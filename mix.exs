@@ -1,7 +1,7 @@
 defmodule ExDlt645.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.1.1"
   @source_url "https://github.com/Ultraluv/ex_dlt645"
 
   def project do
@@ -26,9 +26,9 @@ defmodule ExDlt645.MixProject do
 
   defp deps do
     [
-      {:circuits_uart, "~> 1.4"},
-      {:telemetry, "~> 1.0"},
-      {:ex_doc, ">= 0.0.0", only: :dev, runtime: false}
+      {:circuits_uart, "~> 1.7"},
+      {:telemetry, "~> 1.4"},
+      {:ex_doc, "~> 0.40", only: :dev, runtime: false}
     ]
   end
 

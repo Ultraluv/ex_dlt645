@@ -712,7 +712,7 @@ defmodule ExDlt645.DataId do
         {:ok,
          %Info{
            di: di_int,
-           name: "电压互感器变比(PT)",
+           name: "电流互感器变比(CT)",
            category: :param,
            format: :xxxxxx,
            length: 3,
@@ -724,7 +724,7 @@ defmodule ExDlt645.DataId do
         {:ok,
          %Info{
            di: di_int,
-           name: "电流互感器变比(CT)",
+           name: "电压互感器变比(PT)",
            category: :param,
            format: :xxxxxx,
            length: 3,
