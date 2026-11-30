@@ -869,43 +869,43 @@ defmodule ExDlt645.DataId do
 
   @doc "Decodes raw payload bytes by format atom."
   def decode_by_format(:xxxxxx_xx, bytes) when byte_size(bytes) == 4 do
-    {:ok, BCD.decode_float(bytes, 2, :little)}
+    safe_bcd_float(bytes, 2)
   end
 
   def decode_by_format(:xxx_x, bytes) when byte_size(bytes) == 2 do
-    {:ok, BCD.decode_float(bytes, 1, :little)}
+    safe_bcd_float(bytes, 1)
   end
 
   def decode_by_format(:xxx_xxx, bytes) when byte_size(bytes) == 3 do
-    {:ok, BCD.decode_float(bytes, 3, :little)}
+    safe_bcd_float(bytes, 3)
   end
 
   def decode_by_format(:xx_xxxx, bytes) when byte_size(bytes) == 3 do
-    {:ok, BCD.decode_float(bytes, 4, :little)}
+    safe_bcd_float(bytes, 4)
   end
 
   def decode_by_format(:x_xxx, bytes) when byte_size(bytes) == 2 do
-    {:ok, BCD.decode_float(bytes, 3, :little)}
+    safe_bcd_float(bytes, 3)
   end
 
   def decode_by_format(:xx_xx, bytes) when byte_size(bytes) == 2 do
-    {:ok, BCD.decode_float(bytes, 2, :little)}
+    safe_bcd_float(bytes, 2)
   end
 
   def decode_by_format(:xxxxxx, bytes) when byte_size(bytes) == 3 do
-    {:ok, BCD.decode_integer(bytes, :little)}
+    safe_bcd_int(bytes)
   end
 
   def decode_by_format(:xxxxxxxx, bytes) when byte_size(bytes) == 4 do
-    {:ok, BCD.decode_integer(bytes, :little)}
+    safe_bcd_int(bytes)
   end
 
   def decode_by_format(:demand_and_time, <<val_bytes::bytes-size(3), time_bytes::bytes-size(5)>>) do
-    val = BCD.decode_float(val_bytes, 4, :little)
-
-    case BCD.decode_datetime_min(time_bytes) do
-      {:ok, dt} -> {:ok, %{demand: val, timestamp: dt}}
-      _ -> {:ok, %{demand: val, raw_timestamp: time_bytes}}
+    with {:ok, val} <- safe_bcd_float(val_bytes, 4) do
+      case BCD.decode_datetime_min(time_bytes) do
+        {:ok, dt} -> {:ok, %{demand: val, timestamp: dt}}
+        _ -> {:ok, %{demand: val, raw_timestamp: time_bytes}}
+      end
     end
   end
 
@@ -918,12 +918,18 @@ defmodule ExDlt645.DataId do
   end
 
   def decode_by_format(:yymmddww, <<ww_b, d_b, m_b, y_b>>) do
-    day = BCD.bcd_to_int(d_b)
-    month = BCD.bcd_to_int(m_b)
-    year = 2000 + BCD.bcd_to_int(y_b)
-    weekday = BCD.bcd_to_int(ww_b)
-    {:ok, date} = Date.new(year, month, day)
-    {:ok, %{date: date, weekday: weekday}}
+    try do
+      day = BCD.bcd_to_int(d_b)
+      month = BCD.bcd_to_int(m_b)
+      year = 2000 + BCD.bcd_to_int(y_b)
+      weekday = BCD.bcd_to_int(ww_b)
+
+      with {:ok, date} <- Date.new(year, month, day) do
+        {:ok, %{date: date, weekday: weekday}}
+      end
+    rescue
+      ArgumentError -> {:error, :invalid_bcd}
+    end
   end
 
   def decode_by_format(:address, bytes) when byte_size(bytes) == 6 do
@@ -969,4 +975,16 @@ defmodule ExDlt645.DataId do
   def encode_by_format(:yymmddhhmmss, 6, dt), do: {:ok, BCD.encode_datetime(dt)}
   def encode_by_format(_format, _len, bytes) when is_binary(bytes), do: {:ok, bytes}
   def encode_by_format(_format, _len, val), do: {:error, {:unsupported_value, val}}
+
+  defp safe_bcd_float(bytes, decimals) do
+    {:ok, BCD.decode_float(bytes, decimals, :little)}
+  rescue
+    ArgumentError -> {:error, :invalid_bcd}
+  end
+
+  defp safe_bcd_int(bytes) do
+    {:ok, BCD.decode_integer(bytes, :little)}
+  rescue
+    ArgumentError -> {:error, :invalid_bcd}
+  end
 end

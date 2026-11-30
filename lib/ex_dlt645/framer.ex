@@ -116,11 +116,12 @@ defmodule ExDlt645.Framer do
        ) do
     expected_body_size = 10 + len
 
-    if byte_size(from_68) == expected_body_size + 2 do
-      <<body::bytes-size(^expected_body_size), cs, 0x16>> = from_68
-      cs == Codec.checksum(body)
-    else
-      false
+    case from_68 do
+      <<body::bytes-size(^expected_body_size), cs, 0x16>> ->
+        cs == Codec.checksum(body)
+
+      _ ->
+        false
     end
   end
 

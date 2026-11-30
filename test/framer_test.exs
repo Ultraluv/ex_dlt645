@@ -70,6 +70,20 @@ defmodule ExDlt645.FramerTest do
       assert state2.buffer == <<>>
     end
 
+    test "does not crash when candidate frame has non-0x16 end delimiter" do
+      valid = Codec.pack_read_address_request(preamble_count: 0)
+      # Valid 0x68..0x68 structure and length=0, but ends with 0x3C instead of 0x16
+      bad_end = <<0x68, 0x12, 0x90, 0x78, 0x56, 0x34, 0x12, 0x68, 0x13, 0x00, 0x00, 0x3C>>
+      stream = bad_end <> valid
+
+      {:ok, state} = Framer.init([])
+      {:ok, frames, state2} = Framer.remove_framing(stream, state)
+
+      assert length(frames) == 1
+      assert hd(frames) == valid
+      assert state2.buffer == <<>>
+    end
+
     test "frame timeout flushes partial buffer" do
       {:ok, state} = Framer.init([])
       {:in_frame, [], state2} = Framer.remove_framing(<<0x68, 0x12>>, state)

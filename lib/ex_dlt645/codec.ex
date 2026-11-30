@@ -251,20 +251,23 @@ defmodule ExDlt645.Codec do
       <<0x68, addr_bytes::bytes-size(6), 0x68, ctrl::8, len::8, rest_data::binary>> ->
         expected_remaining = len + 2
 
-        if byte_size(rest_data) == expected_remaining do
-          <<encoded_payload::bytes-size(^len), cs::8, 0x16>> = rest_data
+        case rest_data do
+          <<encoded_payload::bytes-size(^len), cs::8, 0x16>> ->
+            # Validate checksum
+            body = <<0x68, addr_bytes::bytes-size(6), 0x68, ctrl, len, encoded_payload::binary>>
+            calculated_cs = checksum(body)
 
-          # Validate checksum
-          body = <<0x68, addr_bytes::bytes-size(6), 0x68, ctrl, len, encoded_payload::binary>>
-          calculated_cs = checksum(body)
+            if calculated_cs == cs do
+              build_frame(preambles, addr_bytes, ctrl, encoded_payload)
+            else
+              {:error, {:checksum_mismatch, calculated: calculated_cs, received: cs}}
+            end
 
-          if calculated_cs == cs do
-            build_frame(preambles, addr_bytes, ctrl, encoded_payload)
-          else
-            {:error, {:checksum_mismatch, calculated: calculated_cs, received: cs}}
-          end
-        else
-          {:error, :invalid_length}
+          _ when byte_size(rest_data) == expected_remaining ->
+            {:error, :invalid_end_delimiter}
+
+          _ ->
+            {:error, :invalid_length}
         end
 
       _ ->
@@ -302,23 +305,28 @@ defmodule ExDlt645.Codec do
       func in [@ctrl_read_data, @ctrl_read_after] and byte_size(raw_data) >= 4 ->
         <<di_wire::bytes-size(4), value_bytes::binary>> = raw_data
         di = DataId.from_wire_bytes(di_wire)
-        {:ok, parsed_val} = DataId.decode_value(di, value_bytes)
 
-        frame = %Frame{
-          address: address,
-          ctrl: ctrl,
-          func: func,
-          dir: dir,
-          is_error: false,
-          has_next: has_next,
-          di: di,
-          data: value_bytes,
-          data_parsed: parsed_val,
-          raw_data: raw_data,
-          preamble_count: preamble_count
-        }
+        case DataId.decode_value(di, value_bytes) do
+          {:ok, parsed_val} ->
+            frame = %Frame{
+              address: address,
+              ctrl: ctrl,
+              func: func,
+              dir: dir,
+              is_error: false,
+              has_next: has_next,
+              di: di,
+              data: value_bytes,
+              data_parsed: parsed_val,
+              raw_data: raw_data,
+              preamble_count: preamble_count
+            }
 
-        {:ok, frame}
+            {:ok, frame}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
 
       func == @ctrl_read_addr and dir == :slave_to_master and byte_size(raw_data) == 6 ->
         reported_address = BCD.decode_address(raw_data)
