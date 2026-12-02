@@ -10,13 +10,13 @@ defmodule ExDlt645.Framer do
 
   @behaviour Circuits.UART.Framing
 
-  alias ExDlt645.Codec
+  alias ExDlt645.{Codec, Telemetry}
 
-  defstruct buffer: <<>>
+  defstruct buffer: <<>>, telemetry: nil
 
   @impl true
-  def init(_args) do
-    {:ok, %__MODULE__{}}
+  def init(args) do
+    {:ok, %__MODULE__{telemetry: if(is_list(args), do: args[:telemetry])}}
   end
 
   @impl true
@@ -24,7 +24,8 @@ defmodule ExDlt645.Framer do
 
   @impl true
   def remove_framing(data, state) do
-    {emitted, buffer} = scan(state.buffer <> data, [])
+    {{emitted, discarded}, buffer} = scan(state.buffer <> data, {[], %{}})
+    report(state, discarded)
     new_state = %{state | buffer: buffer}
 
     case emitted do
@@ -39,12 +40,14 @@ defmodule ExDlt645.Framer do
   end
 
   def frame_timeout(state) do
-    {:ok, [{:partial, state.buffer}], %__MODULE__{buffer: <<>>}}
+    report(state, %{partial_timeout_bytes: byte_size(state.buffer), partial_timeout: 1})
+    {:ok, [{:partial, state.buffer}], %{state | buffer: <<>>}}
   end
 
   @impl true
-  def flush(direction, %__MODULE__{} = _state) when direction in [:receive, :both] do
-    %__MODULE__{buffer: <<>>}
+  def flush(direction, %__MODULE__{} = state) when direction in [:receive, :both] do
+    if state.buffer != <<>>, do: report(state, %{flush_bytes: byte_size(state.buffer)})
+    %{state | buffer: <<>>}
   end
 
   def flush(_direction, state), do: state
@@ -54,14 +57,15 @@ defmodule ExDlt645.Framer do
 
   # Skip leading 0xFE preambles while searching for 0x68
   defp scan(<<0xFE, _rest::binary>> = buffer, acc) do
-    case find_first_68(buffer, 0) do
-      {:ok, offset} ->
-        <<_lead::bytes-size(^offset), candidate_start::binary>> = buffer
+    case preamble_end(buffer, 0) do
+      {<<0x68, _::binary>> = candidate_start, offset} ->
         scan_from_68(candidate_start, buffer, offset, acc)
 
-      :not_found ->
-        # Only 0xFE bytes so far, keep them in buffer
+      {<<>>, _offset} ->
         {acc, buffer}
+
+      {remaining, _offset} ->
+        scan(remaining, acc)
     end
   end
 
@@ -72,7 +76,7 @@ defmodule ExDlt645.Framer do
 
   # Noise byte before 0x68/0xFE: drop one byte and resync
   defp scan(<<_noise, rest::binary>>, acc) do
-    scan(rest, acc)
+    scan(rest, count(acc, :noise_bytes))
   end
 
   defp scan_from_68(from_68, full_buffer, prefix_len, acc) do
@@ -93,42 +97,44 @@ defmodule ExDlt645.Framer do
             <<candidate::bytes-size(^total_frame_len), rest::binary>> = full_buffer
             <<_prefix::bytes-size(^prefix_len), frame_body_with_cs_end::binary>> = candidate
 
-            if valid_frame?(frame_body_with_cs_end, len) do
-              scan(rest, [candidate | acc])
-            else
-              # Invalid checksum or end delimiter: slide by 1 byte to resynchronize
-              <<_drop, next_buffer::binary>> = full_buffer
-              scan(next_buffer, acc)
+            case validate_frame(frame_body_with_cs_end, len) do
+              :ok ->
+                {frames, counters} = acc
+                scan(rest, {[candidate | frames], counters})
+
+              reason ->
+                <<_start, next_buffer::binary>> = from_68
+                scan(next_buffer, count(acc, reason))
             end
           end
 
         _ ->
-          # Second 0x68 was missing! Drop one byte from original and scan again
-          <<_drop, next_buffer::binary>> = full_buffer
-          scan(next_buffer, acc)
+          # Skip the preamble and rejected start byte before scanning again.
+          <<_start, next_buffer::binary>> = from_68
+          scan(next_buffer, count(acc, :bad_second_delimiter))
       end
     end
   end
 
-  defp valid_frame?(
-         <<0x68, _addr::bytes-size(6), 0x68, _ctrl, len, _rest::binary>> = from_68,
-         len
-       ) do
-    expected_body_size = 10 + len
+  defp validate_frame(frame, len) do
+    body_size = 10 + len
+    <<body::bytes-size(^body_size), cs, ending>> = frame
 
-    case from_68 do
-      <<body::bytes-size(^expected_body_size), cs, 0x16>> ->
-        cs == Codec.checksum(body)
-
-      _ ->
-        false
+    cond do
+      ending != 0x16 -> :bad_end_delimiter
+      cs != Codec.checksum(body) -> :bad_checksum
+      true -> :ok
     end
   end
 
-  defp valid_frame?(_, _), do: false
+  defp count({frames, counts}, key), do: {frames, Map.update(counts, key, 1, &(&1 + 1))}
 
-  defp find_first_68(<<0x68, _::binary>>, offset), do: {:ok, offset}
-  defp find_first_68(<<0xFE, rest::binary>>, offset), do: find_first_68(rest, offset + 1)
-  defp find_first_68(<<_other, rest::binary>>, offset), do: find_first_68(rest, offset + 1)
-  defp find_first_68(<<>>, _offset), do: :not_found
+  defp report(%{telemetry: metadata}, counts) when is_map(metadata) and map_size(counts) > 0 do
+    Telemetry.emit([:framer, :discard], counts, metadata)
+  end
+
+  defp report(_state, _counts), do: :ok
+
+  defp preamble_end(<<0xFE, rest::binary>>, offset), do: preamble_end(rest, offset + 1)
+  defp preamble_end(rest, offset), do: {rest, offset}
 end

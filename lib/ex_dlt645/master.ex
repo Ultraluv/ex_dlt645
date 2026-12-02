@@ -12,7 +12,7 @@ defmodule ExDlt645.Master do
   use GenServer
   import Bitwise
 
-  alias ExDlt645.{Codec, Framer, Frame, Telemetry, Transport}
+  alias ExDlt645.{BCD, Codec, DataId, Framer, Frame, Telemetry, Transport}
 
   defstruct parent_pid: nil,
             tty: nil,
@@ -22,6 +22,10 @@ defmodule ExDlt645.Master do
             timeout: 5_000,
             uart_opts: [],
             status: :closed,
+            master_id: nil,
+            transport_session: nil,
+            frame_summary: false,
+            frame_metadata: nil,
             cmd: nil,
             last_cmd: nil
 
@@ -36,6 +40,8 @@ defmodule ExDlt645.Master do
 
   ## Parameters
   - `:tty` - Serial device path (e.g. `"/dev/ttyUSB0"`), virtual target (`"virtual"`), or TCP spec (`"tcp://192.168.1.100:10001"`).
+  - `:frame_summary` - Emit TX and RX byte counts for diagnostics (default `false`).
+  - `:master_id` - Logical link identifier used in telemetry (defaults to the master PID).
   - `:active` - If `true`, asynchronous notifications are delivered to caller PID (default `false`).
   - `:timeout` - Request timeout in milliseconds (default 5,000 ms).
   - `:transport` - Optional explicit Transport module (defaults to resolving based on `:tty`).
@@ -71,9 +77,15 @@ defmodule ExDlt645.Master do
   def read_data(pid, address, di, opts \\ []) do
     packet = Codec.pack_read_request(address, di, opts)
     timeout = Keyword.get(opts, :timeout)
-    meta = %{address: address, di: di, func: 0x11}
 
-    case GenServer.call(pid, {:request, meta, packet, timeout}, :infinity) do
+    context =
+      opts
+      |> Keyword.get(:telemetry_context, %{})
+      |> Map.take([:channel_id, :device_id, :point_id, :config_revision, :poll_tier])
+
+    meta = %{address: address, di: di, func: 0x11, match_read: true, telemetry_context: context}
+
+    case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{} = frame} ->
         if Keyword.get(opts, :raw, false) do
           {:ok, frame}
@@ -97,7 +109,7 @@ defmodule ExDlt645.Master do
     timeout = Keyword.get(opts, :timeout)
     meta = %{address: "AAAAAAAAAAAA", di: nil, func: 0x13}
 
-    case GenServer.call(pid, {:request, meta, packet, timeout}, :infinity) do
+    case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{} = frame} ->
         {:ok, frame.data_parsed}
 
@@ -118,7 +130,7 @@ defmodule ExDlt645.Master do
     timeout = Keyword.get(opts, :timeout)
     meta = %{address: address, di: di, func: 0x14}
 
-    case GenServer.call(pid, {:request, meta, packet, timeout}, :infinity) do
+    case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{} = frame} ->
         if Keyword.get(opts, :raw, false), do: {:ok, frame}, else: :ok
 
@@ -136,7 +148,7 @@ defmodule ExDlt645.Master do
     timeout = Keyword.get(opts, :timeout)
     meta = %{address: old_address, di: nil, func: 0x15}
 
-    case GenServer.call(pid, {:request, meta, packet, timeout}, :infinity) do
+    case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{}} -> :ok
       other -> other
     end
@@ -153,7 +165,7 @@ defmodule ExDlt645.Master do
     meta = %{address: "999999999999", di: nil, func: 0x08}
 
     # Broadcast commands usually don't have slave reply on RS-485
-    GenServer.call(pid, {:broadcast, meta, packet, timeout}, :infinity)
+    dispatch(pid, :broadcast, meta, packet, timeout)
   end
 
   @doc """
@@ -165,7 +177,7 @@ defmodule ExDlt645.Master do
     timeout = Keyword.get(opts, :timeout)
     meta = %{address: address, di: nil, func: 0x16}
 
-    case GenServer.call(pid, {:request, meta, packet, timeout}, :infinity) do
+    case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{}} -> :ok
       other -> other
     end
@@ -178,7 +190,7 @@ defmodule ExDlt645.Master do
   def custom_request(pid, raw_packet, opts \\ []) do
     timeout = Keyword.get(opts, :timeout)
     meta = %{address: "custom", di: nil, func: nil}
-    GenServer.call(pid, {:request, meta, raw_packet, timeout}, :infinity)
+    dispatch(pid, :request, meta, raw_packet, timeout)
   end
 
   # =========================================================================
@@ -195,7 +207,13 @@ defmodule ExDlt645.Master do
 
     transport = Transport.resolve_transport(params, tty)
     {:ok, uart_pid} = transport.start_link()
-    status = open_uart(transport, uart_pid, tty, uart_opts)
+    master_id = Keyword.get(params, :master_id, self())
+
+    frame_metadata = %{
+      transport: Telemetry.transport_type(transport),
+      role: :master,
+      master_id: master_id
+    }
 
     state = %__MODULE__{
       parent_pid: parent_pid,
@@ -205,60 +223,32 @@ defmodule ExDlt645.Master do
       transport: transport,
       timeout: timeout,
       uart_opts: uart_opts,
-      status: status
+      master_id: master_id,
+      frame_summary: Keyword.get(params, :frame_summary, false),
+      frame_metadata: frame_metadata
     }
 
-    {:ok, state}
+    {:ok, open_uart(state, :initial_open)}
   end
 
   @impl true
   def handle_call(:state, _from, state), do: {:reply, state, state}
 
-  def handle_call(:open, _from, %__MODULE__{} = state) do
-    {:reply, :ok,
-     %{state | status: open_uart(state.transport, state.uart_pid, state.tty, state.uart_opts)}}
+  def handle_call(:open, _from, state) do
+    {:reply, :ok, state |> interrupt(:reopen) |> open_uart(:reopen)}
   end
 
-  def handle_call(:close, _from, %__MODULE__{} = state) do
-    state.transport.close(state.uart_pid)
-    {:reply, :ok, %{state | status: :closed, cmd: nil, last_cmd: nil}}
+  def handle_call(:close, _from, state) do
+    state = interrupt(state, :local_close)
+    close_uart(state, :local_close)
+    {:reply, :ok, %{state | status: :closed, last_cmd: nil}}
   end
 
-  def handle_call({:request, _meta, _packet, _to}, _from, %__MODULE__{status: :closed} = state) do
-    {:reply, {:error, :closed}, state}
-  end
-
-  def handle_call({:request, _meta, _packet, _to}, _from, %__MODULE__{cmd: cmd} = state)
-      when cmd != nil do
-    {:reply, {:error, :busy}, state}
-  end
-
-  def handle_call({:broadcast, meta, packet, _to}, _from, state) do
-    metadata =
-      Telemetry.request_metadata(
-        transport_type(state),
-        :master,
-        mode(state),
-        meta.address,
-        meta.func,
-        meta.di
-      )
-
-    started = Telemetry.start(metadata)
-
-    with :ok <- state.transport.flush(state.uart_pid),
-         :ok <- state.transport.write(state.uart_pid, packet) do
-      Telemetry.stop(metadata, started, :ok)
-      {:reply, :ok, state}
-    else
-      {:error, reason} ->
-        Telemetry.stop(metadata, started, {:error, reason})
-        {:reply, {:error, reason}, state}
-    end
-  end
-
-  def handle_call({:request, meta, packet, custom_timeout}, _from, %__MODULE__{} = state) do
+  def handle_call({operation, meta, packet, custom_timeout, enqueued}, _from, state)
+      when operation in [:request, :broadcast] do
+    received_at = System.monotonic_time()
     timeout = custom_timeout || state.timeout
+    {context, meta} = Map.pop(meta, :telemetry_context, %{})
 
     metadata =
       Telemetry.request_metadata(
@@ -269,119 +259,372 @@ defmodule ExDlt645.Master do
         meta.func,
         meta.di
       )
+      |> Map.merge(context)
+      |> Map.merge(%{
+        command: if(meta.func, do: Codec.func_name(meta.func), else: :custom),
+        operation: operation,
+        request_id: make_ref(),
+        master_id: state.master_id,
+        master_pid: self(),
+        transport_pid: state.uart_pid,
+        normalized_di: if(meta.di != nil, do: DataId.to_integer(meta.di)),
+        timeout_ms: timeout
+      })
 
     started = Telemetry.start(metadata)
 
-    with :ok <- state.transport.flush(state.uart_pid),
-         :ok <- state.transport.write(state.uart_pid, packet) do
-      if state.active do
-        master = self()
-        uart_pid = state.uart_pid
-        transport = state.transport
+    request = %{
+      meta: meta,
+      metadata: metadata,
+      started: started,
+      measurements: %{queue_duration: max(received_at - enqueued, 0)}
+    }
 
-        Task.start_link(fn ->
-          result = read_reply(transport, uart_pid, timeout)
-          Telemetry.stop(metadata, started, result)
-          send(master, {:async_done, meta, result})
-        end)
-
-        {:reply, :ok, %{state | cmd: meta}}
-      else
-        result = read_reply(state.transport, state.uart_pid, timeout)
-        Telemetry.stop(metadata, started, result)
-        {:reply, result, %{state | cmd: nil, last_cmd: meta}}
-      end
-    else
-      {:error, reason} ->
-        Telemetry.stop(metadata, started, {:error, reason})
-        {:reply, {:error, reason}, state}
+    case state do
+      %{status: :closed} -> finish_call(state, request, {:error, :closed}, :admission)
+      %{cmd: cmd} when cmd != nil -> finish_call(state, request, {:error, :busy}, :admission)
+      _ -> send_request(state, request, packet, timeout, operation)
     end
   end
 
   @impl true
-  def handle_info({:async_done, meta, result}, %__MODULE__{} = state) do
-    notify(state.parent_pid, meta, result)
-    {:noreply, %{state | cmd: nil, last_cmd: meta}}
+  def handle_info(
+        {:async_done, id, outcome, finished_at},
+        %{cmd: %{metadata: %{request_id: id}} = cmd} = state
+      ) do
+    Process.demonitor(cmd.monitor, [:flush])
+    result = finish_read(cmd, outcome, finished_at)
+    notify(state.parent_pid, cmd.meta, result)
+    {:noreply, %{state | cmd: nil, last_cmd: cmd.meta}}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{cmd: %{monitor: ref} = cmd} = state) do
+    result = {:error, {:task_interrupted, exit_reason(reason)}}
+    finish(cmd, result, :interrupted)
+    notify(state.parent_pid, cmd.meta, result)
+    {:noreply, %{state | cmd: nil, last_cmd: cmd.meta}}
+  end
+
+  def handle_info({:ex_dlt645_transport, pid, session, trigger, reason}, %{uart_pid: pid} = state) do
+    link_event(state, trigger, {:error, reason}, System.monotonic_time())
+    state = if session == state.transport_session, do: %{state | status: :closed}, else: state
+    {:noreply, state}
+  end
+
+  def handle_info({:circuits_uart, _tty, {:error, reason}}, state) do
+    link_event(state, :io_error, {:error, reason}, System.monotonic_time())
+    {:noreply, state}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
 
   @impl true
-  def terminate(_reason, %__MODULE__{} = state) do
-    state.transport.close(state.uart_pid)
-    state.transport.stop(state.uart_pid)
+  def terminate(_reason, state) do
+    interrupt(state, :shutdown)
+
+    if state.uart_pid && Process.alive?(state.uart_pid) do
+      close_uart(state, :shutdown)
+      state.transport.stop(state.uart_pid)
+    end
+
     :ok
   end
 
-  # =========================================================================
-  # Private Helpers
-  # =========================================================================
+  defp dispatch(pid, operation, meta, packet, timeout) do
+    GenServer.call(pid, {operation, meta, packet, timeout, System.monotonic_time()}, :infinity)
+  end
 
-  defp open_uart(transport, uart_pid, tty, uart_opts) do
-    opts =
-      uart_opts
-      |> Keyword.put_new(:speed, 2400)
-      |> Keyword.put_new(:framing, {Framer, []})
+  defp send_request(state, request, packet, timeout, operation) do
+    with {:ok, request} <-
+           send_stage(request, :flush, fn -> state.transport.flush(state.uart_pid) end),
+         {:ok, request} <-
+           send_stage(request, :write, fn -> state.transport.write(state.uart_pid, packet) end) do
+      request = put_in(request.measurements[:tx_bytes], byte_size(packet))
+      summarize(state, request, :tx, packet)
 
-    case transport.open(uart_pid, tty, opts) do
-      :ok -> :open
-      _ -> :closed
+      case operation do
+        :broadcast -> finish_call(state, request, :ok, :write)
+        :request -> await_reply(state, request, timeout)
+      end
+    else
+      {:error, request, reason, stage} ->
+        if state.transport != Transport.Tcp or reason != :closed,
+          do: link_event(state, :io_error, {:error, reason}, System.monotonic_time(), stage)
+
+        finish_call(state, request, {:error, reason}, stage)
     end
   end
 
-  defp read_reply(transport, uart_pid, timeout) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    read_loop(transport, uart_pid, <<>>, deadline)
+  defp send_stage(request, stage, operation) do
+    started = System.monotonic_time()
+    result = transport_operation(operation)
+    measurement = if stage == :flush, do: :flush_duration, else: :write_duration
+    request = put_in(request.measurements[measurement], System.monotonic_time() - started)
+
+    case result do
+      :ok -> {:ok, request}
+      {:error, reason} -> {:error, request, reason, stage}
+    end
   end
 
-  defp read_loop(transport, uart_pid, buffer, deadline) do
+  defp await_reply(state, request, timeout) do
+    request = Map.put(request, :wait_started, System.monotonic_time())
+
+    if state.active do
+      master = self()
+
+      {worker, monitor} =
+        spawn_monitor(fn ->
+          outcome = read_reply(state, request, timeout)
+
+          send(
+            master,
+            {:async_done, request.metadata.request_id, outcome, System.monotonic_time()}
+          )
+        end)
+
+      {:reply, :ok, %{state | cmd: Map.merge(request, %{worker: worker, monitor: monitor})}}
+    else
+      outcome = read_reply(state, request, timeout)
+      result = finish_read(request, outcome, System.monotonic_time())
+      {:reply, result, %{state | last_cmd: request.meta}}
+    end
+  end
+
+  defp interrupt(%{cmd: nil} = state, _trigger), do: state
+
+  defp interrupt(%{cmd: cmd} = state, trigger) do
+    Process.exit(cmd.worker, :kill)
+    Process.demonitor(cmd.monitor, [:flush])
+    result = {:error, {:task_interrupted, trigger}}
+    finish(cmd, result, :interrupted)
+    notify(state.parent_pid, cmd.meta, result)
+    %{state | cmd: nil}
+  end
+
+  defp transport_operation(operation) do
+    operation.()
+  catch
+    :exit, {reason, {GenServer, :call, _args}} -> {:error, exit_reason(reason)}
+  end
+
+  defp exit_reason(reason) when is_atom(reason), do: reason
+  defp exit_reason(_reason), do: :exception
+
+  defp finish_call(state, request, result, stage) do
+    finish(request, result, stage)
+    {:reply, result, state}
+  end
+
+  defp finish(request, result, stage) do
+    classification =
+      case {request.metadata.operation, result, stage} do
+        {:broadcast, :ok, _} -> :broadcast_written
+        {_, {:ok, _}, _} -> :reply_received
+        {_, _, :admission} -> :rejected
+        _ -> :failed
+      end
+
+    metadata = Map.merge(request.metadata, %{stage: stage, outcome: classification})
+    Telemetry.stop(metadata, request.started, result, request.measurements)
+  end
+
+  defp finish_read(request, {result, stage, rx_bytes, skipped}, finished_at) do
+    measurements =
+      Map.merge(request.measurements, %{
+        rx_bytes: rx_bytes,
+        reply_wait_duration: finished_at - request.wait_started
+      })
+
+    Telemetry.emit([:request, :matching], Map.put(skipped, :rx_bytes, rx_bytes), request.metadata)
+
+    if stage == :transport_read and request.metadata.transport != :tcp do
+      {:error, reason} = result
+
+      Telemetry.emit(
+        [:link, :lifecycle],
+        %{count: 1},
+        request.metadata
+        |> Map.take([:transport, :role, :master_id, :master_pid, :transport_pid])
+        |> Map.merge(%{trigger: :io_error, stage: :read, result: :error, reason: reason})
+      )
+    end
+
+    finish(%{request | measurements: measurements}, result, stage)
+    result
+  end
+
+  defp open_uart(state, trigger) do
+    started = System.monotonic_time()
+
+    session = make_ref()
+
+    opts =
+      state.uart_opts
+      |> Keyword.put_new(:speed, 2400)
+      |> Keyword.put_new(:active, false)
+      |> Keyword.update(:framing, default_framing(state), fn
+        Framer ->
+          {Framer, telemetry: state.frame_metadata}
+
+        {Framer, args} when is_list(args) ->
+          {Framer, Keyword.put_new(args, :telemetry, state.frame_metadata)}
+
+        framing ->
+          framing
+      end)
+
+    opts =
+      if state.transport == Transport.Tcp,
+        do: Keyword.put(opts, :transport_session, session),
+        else: opts
+
+    result = transport_operation(fn -> state.transport.open(state.uart_pid, state.tty, opts) end)
+    link_event(state, trigger, result, started)
+    %{state | status: if(result == :ok, do: :open, else: :closed), transport_session: session}
+  end
+
+  defp default_framing(%{transport: Transport.UART} = state) do
+    if state.uart_opts[:rx_framing_timeout] do
+      {Framer, telemetry: state.frame_metadata}
+    else
+      Circuits.UART.Framing.None
+    end
+  end
+
+  defp default_framing(state), do: {Framer, telemetry: state.frame_metadata}
+
+  defp uart_framing?(%{transport: Transport.UART} = state) do
+    case Keyword.get_lazy(state.uart_opts, :framing, fn -> default_framing(state) end) do
+      Framer -> true
+      {Framer, _args} -> true
+      _ -> false
+    end
+  end
+
+  defp uart_framing?(_state), do: false
+
+  defp close_uart(state, trigger) do
+    started = System.monotonic_time()
+    result = transport_operation(fn -> state.transport.close(state.uart_pid) end)
+    link_event(state, trigger, result, started)
+  end
+
+  defp link_event(state, trigger, result, started, stage \\ nil) do
+    {status, reason} =
+      case result do
+        :ok -> {:ok, nil}
+        {:error, reason} -> {:error, reason}
+      end
+
+    Telemetry.emit(
+      [:link, :lifecycle],
+      %{count: 1, duration: System.monotonic_time() - started},
+      Map.merge(state.frame_metadata, %{
+        master_pid: self(),
+        transport_pid: state.uart_pid,
+        trigger: trigger,
+        stage: stage,
+        result: status,
+        reason: reason
+      })
+    )
+  end
+
+  defp read_reply(state, request, timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    # A configured UART DL/T 645 framer already reports its own discards.
+    metadata = if not uart_framing?(state), do: request.metadata
+    framer = %Framer{telemetry: metadata}
+    skipped = %{direction: 0, address: 0, function: 0, di: 0, decode_error: 0}
+    read_loop(state, framer, deadline, request, 0, skipped)
+  end
+
+  defp read_loop(state, framer, deadline, request, rx_bytes, skipped) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
-    if remaining <= 0 do
-      {:error, :timeout}
-    else
-      case transport.read(uart_pid, remaining) do
-        {:ok, <<>>} ->
-          {:error, :timeout}
+    read =
+      if remaining > 0,
+        do: transport_operation(fn -> state.transport.read(state.uart_pid, remaining) end),
+        else: {:ok, <<>>}
 
-        {:ok, chunk} when is_binary(chunk) ->
-          new_buffer = buffer <> chunk
-          # Try parsing frame
-          case Framer.remove_framing(new_buffer, %Framer{}) do
-            {:ok, [frame_bin | _], _state} ->
-              parse_and_return(frame_bin)
+    case read do
+      {:ok, <<>>} ->
+        Framer.frame_timeout(framer)
+        stage = if skipped.decode_error > 0, do: :decode, else: :wait_timeout
+        {{:error, :timeout}, stage, rx_bytes, skipped}
 
-            _ ->
-              case Codec.parse_frame(new_buffer) do
-                {:ok, frame} ->
-                  handle_frame_result(frame)
+      {:ok, {:partial, chunk}} when state.transport == Transport.UART ->
+        # The UART framer has timed out and already reported these bytes.
+        read_loop(state, framer, deadline, request, rx_bytes + byte_size(chunk), skipped)
 
-                _ ->
-                  read_loop(transport, uart_pid, new_buffer, deadline)
-              end
+      {:ok, chunk} when is_binary(chunk) ->
+        read_chunk(chunk, state, framer, deadline, request, rx_bytes, skipped)
+
+      {:ok, {:partial, chunk}} ->
+        read_chunk(chunk, state, framer, deadline, request, rx_bytes, skipped)
+
+      {:ok, {:error, reason, _data}} ->
+        {{:error, reason}, :transport_read, rx_bytes, skipped}
+
+      {:error, reason} ->
+        {{:error, reason}, :transport_read, rx_bytes, skipped}
+    end
+  end
+
+  defp read_chunk(chunk, state, framer, deadline, request, rx_bytes, skipped) do
+    summarize(state, request, :rx, chunk)
+    {_, frames, next_framer} = Framer.remove_framing(chunk, framer)
+    rx_bytes = rx_bytes + byte_size(chunk)
+
+    case find_reply(frames, request, skipped) do
+      {nil, counts} ->
+        read_loop(state, next_framer, deadline, request, rx_bytes, counts)
+
+      {%Frame{is_error: true, error_code: code}, counts} ->
+        {{:error, {:meter_error, code, Codec.error_reason(code)}}, :meter, rx_bytes, counts}
+
+      {frame, counts} ->
+        {{:ok, frame}, :reply, rx_bytes, counts}
+    end
+  end
+
+  defp summarize(%{frame_summary: true}, request, direction, bytes) do
+    Telemetry.emit(
+      [:wire, :summary],
+      %{bytes: byte_size(bytes), count: 1},
+      Map.put(request.metadata, :direction, direction)
+    )
+  end
+
+  defp summarize(_state, _request, _direction, _bytes), do: :ok
+
+  defp find_reply(frames, request, skipped) do
+    Enum.reduce_while(frames, {nil, skipped}, fn bytes, {nil, counts} ->
+      case Codec.parse_frame(bytes, request.metadata) do
+        {:ok, frame} ->
+          case mismatch(frame, request.meta) do
+            nil -> {:halt, {frame, counts}}
+            reason -> {:cont, {nil, Map.update!(counts, reason, &(&1 + 1))}}
           end
 
-        {:error, reason} ->
-          {:error, reason}
+        {:error, _} ->
+          {:cont, {nil, Map.update!(counts, :decode_error, &(&1 + 1))}}
       end
+    end)
+  end
+
+  defp mismatch(frame, %{match_read: true, address: address, di: di, func: func}) do
+    cond do
+      frame.dir != :slave_to_master -> :direction
+      not BCD.address_match?(frame.address, String.trim(address)) -> :address
+      frame.func != func -> :function
+      not frame.is_error and frame.di != DataId.to_integer(di) -> :di
+      true -> nil
     end
   end
 
-  defp parse_and_return(frame_bin) do
-    case Codec.parse_frame(frame_bin) do
-      {:ok, frame} -> handle_frame_result(frame)
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp handle_frame_result(%Frame{is_error: true} = frame) do
-    reason = Codec.error_reason(frame.error_code)
-    {:error, {:meter_error, frame.error_code, reason}}
-  end
-
-  defp handle_frame_result(%Frame{} = frame) do
-    {:ok, frame}
-  end
+  defp mismatch(_frame, _meta), do: nil
 
   defp apply_scaling(val, di, opts) when is_float(val) do
     scaled =
@@ -429,12 +672,12 @@ defmodule ExDlt645.Master do
   defp apply_scaling(val, _di, _opts), do: val
 
   defp is_current_di?(di) do
-    di_int = ExDlt645.DataId.to_integer(di)
+    di_int = DataId.to_integer(di)
     di_int >>> 16 == 0x0202
   end
 
   defp is_voltage_di?(di) do
-    di_int = ExDlt645.DataId.to_integer(di)
+    di_int = DataId.to_integer(di)
     di_int >>> 16 == 0x0201
   end
 
@@ -447,7 +690,5 @@ defmodule ExDlt645.Master do
   defp mode(%__MODULE__{active: true}), do: :active
   defp mode(%__MODULE__{active: false}), do: :passive
 
-  defp transport_type(%__MODULE__{transport: Transport.Virtual}), do: :virtual
-  defp transport_type(%__MODULE__{transport: Transport.Tcp}), do: :tcp
-  defp transport_type(_), do: :uart
+  defp transport_type(state), do: Telemetry.transport_type(state.transport)
 end

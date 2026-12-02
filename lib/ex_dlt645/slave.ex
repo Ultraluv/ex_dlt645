@@ -13,7 +13,7 @@ defmodule ExDlt645.Slave do
 
   import Bitwise
 
-  alias ExDlt645.{BCD, Codec, DataId, Framer, Frame, Transport}
+  alias ExDlt645.{BCD, Codec, DataId, Framer, Frame, Telemetry, Transport}
 
   defstruct address: "000000000001",
             tty: "virtual",
@@ -92,17 +92,18 @@ defmodule ExDlt645.Slave do
     transport = Transport.resolve_transport(params, tty)
     {:ok, uart_pid} = transport.start_link()
 
+    metadata = link_metadata(transport, uart_pid)
+
     opts =
       uart_opts
       |> Keyword.put(:active, true)
       |> Keyword.put_new(:speed, 2400)
-      |> Keyword.put_new(:framing, {Framer, []})
+      |> Keyword.put_new(:framing, {Framer, telemetry: metadata})
 
-    status =
-      case transport.open(uart_pid, tty, opts) do
-        :ok -> :open
-        _ -> :closed
-      end
+    started = System.monotonic_time()
+    result = transport.open(uart_pid, tty, opts)
+    link_event(metadata, :initial_open, result, started)
+    status = if result == :ok, do: :open, else: :closed
 
     state = %__MODULE__{
       address: address,
@@ -141,13 +142,34 @@ defmodule ExDlt645.Slave do
 
   # UART Messages from Transport
   @impl true
-  def handle_info({:circuits_uart, _tty, {:error, _reason}}, state) do
+  def handle_info({:circuits_uart, _tty, {:error, reason}}, state) do
+    link_event(
+      link_metadata(state.transport, state.uart_pid),
+      :io_error,
+      {:error, reason},
+      System.monotonic_time()
+    )
+
     {:noreply, state}
+  end
+
+  def handle_info(
+        {:ex_dlt645_transport, pid, _session, trigger, reason},
+        %{uart_pid: pid} = state
+      ) do
+    link_event(
+      link_metadata(state.transport, pid),
+      trigger,
+      {:error, reason},
+      System.monotonic_time()
+    )
+
+    {:noreply, %{state | status: :closed}}
   end
 
   def handle_info({:circuits_uart, _tty, raw_bytes}, state) when is_binary(raw_bytes) do
     # When Framer emits framed packet
-    case Codec.parse_frame(raw_bytes) do
+    case Codec.parse_frame(raw_bytes, link_metadata(state.transport, state.uart_pid)) do
       {:ok, %Frame{} = frame} ->
         handle_incoming_frame(frame, state)
 
@@ -161,7 +183,9 @@ defmodule ExDlt645.Slave do
   @impl true
   def terminate(_reason, state) do
     if state.uart_pid do
-      state.transport.close(state.uart_pid)
+      started = System.monotonic_time()
+      result = state.transport.close(state.uart_pid)
+      link_event(link_metadata(state.transport, state.uart_pid), :shutdown, result, started)
       state.transport.stop(state.uart_pid)
     end
 
@@ -176,7 +200,35 @@ defmodule ExDlt645.Slave do
 
   defp handle_incoming_frame(%Frame{} = frame, state) do
     if BCD.address_match?(state.address, frame.address) do
-      process_request(frame, state)
+      started = System.monotonic_time()
+      {next, outcome, error_code, response} = process_request(frame, state)
+      write_result = if response, do: state.transport.write(state.uart_pid, response)
+
+      {write_status, write_reason} =
+        case write_result do
+          nil -> {:not_required, nil}
+          :ok -> {:ok, nil}
+          {:error, reason} -> {:error, reason}
+        end
+
+      metadata = link_metadata(state.transport, state.uart_pid)
+
+      Telemetry.emit(
+        [:slave, :service],
+        %{count: 1, duration: System.monotonic_time() - started},
+        Map.merge(metadata, %{
+          address: state.address,
+          func: frame.func,
+          di: request_di(frame),
+          result: outcome,
+          meter_error_code: error_code,
+          write_result: write_status,
+          reason: write_reason,
+          responded: write_status == :ok
+        })
+      )
+
+      {:noreply, next}
     else
       # Not addressed to this meter
       {:noreply, state}
@@ -184,67 +236,84 @@ defmodule ExDlt645.Slave do
   end
 
   defp process_request(%Frame{func: 0x11, di: di}, state) do
-    # Read Data request
-    case Map.fetch(state.data, di) do
-      {:ok, val} ->
-        {:ok, encoded_bytes} = DataId.encode_value(di, val)
-        reply = Codec.pack_read_response(state.address, di, encoded_bytes)
-        state.transport.write(state.uart_pid, reply)
-        {:noreply, state}
-
-      :error ->
-        # Data does not exist (error code 0x20)
-        reply = Codec.pack_error_response(state.address, 0x11, 0x20)
-        state.transport.write(state.uart_pid, reply)
-        {:noreply, state}
+    with {:ok, value} <- Map.fetch(state.data, di),
+         {:ok, encoded} <- DataId.encode_value(di, value) do
+      {state, :ok, nil, Codec.pack_read_response(state.address, di, encoded)}
+    else
+      :error -> service_error(state, 0x11, 0x20, :unknown_di)
+      {:error, _} -> service_error(state, 0x11, 0x01, :invalid_value)
     end
   end
 
   defp process_request(%Frame{func: 0x13}, state) do
-    # Read Address request
-    reply = Codec.pack_read_address_response(state.address)
-    state.transport.write(state.uart_pid, reply)
-    {:noreply, state}
+    {state, :ok, nil, Codec.pack_read_address_response(state.address)}
   end
 
-  defp process_request(%Frame{func: 0x15, raw_data: new_addr_bcd}, state) do
-    # Write Address request
+  defp process_request(%Frame{func: 0x15, raw_data: <<_::48>> = new_addr_bcd}, state) do
     new_addr = BCD.decode_address(new_addr_bcd)
-    reply = Codec.pack_frame(new_addr, 0x80 ||| 0x15, <<>>)
-    state.transport.write(state.uart_pid, reply)
-    {:noreply, %{state | address: new_addr}}
+    {%{state | address: new_addr}, :ok, nil, Codec.pack_frame(new_addr, 0x80 ||| 0x15, <<>>)}
   end
 
-  defp process_request(%Frame{func: 0x14, raw_data: payload}, state) do
-    # Write Data request: <<di_wire::4, _pwd::4, _op::4, val_bytes::binary>>
-    case payload do
-      <<di_wire::bytes-size(4), _pwd::bytes-size(4), _op::bytes-size(4), val_bytes::binary>> ->
-        di = DataId.from_wire_bytes(di_wire)
-        {:ok, parsed_val} = DataId.decode_value(di, val_bytes)
-        new_data = Map.put(state.data, di, parsed_val)
+  defp process_request(
+         %Frame{
+           func: 0x14,
+           raw_data: <<di_wire::bytes-size(4), _credentials::64, value::binary>>
+         },
+         state
+       ) do
+    di = DataId.from_wire_bytes(di_wire)
 
-        reply = Codec.pack_frame(state.address, 0x80 ||| 0x14, <<>>)
-        state.transport.write(state.uart_pid, reply)
-        {:noreply, %{state | data: new_data}}
+    case DataId.decode_value(di, value) do
+      {:ok, parsed} ->
+        next = %{state | data: Map.put(state.data, di, parsed)}
+        {next, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x14, <<>>)}
 
-      _ ->
-        {:noreply, state}
+      {:error, _} ->
+        {state, :invalid_payload, nil, nil}
     end
   end
 
-  defp process_request(%Frame{func: 0x08}, state) do
-    # Broadcast time sync: no response
-    {:noreply, state}
-  end
+  defp process_request(%Frame{func: func}, state) when func in [0x14, 0x15],
+    do: {state, :invalid_payload, nil, nil}
+
+  defp process_request(%Frame{func: 0x08}, state), do: {state, :broadcast, nil, nil}
 
   defp process_request(%Frame{func: 0x16}, state) do
-    # Freeze command
-    reply = Codec.pack_frame(state.address, 0x80 ||| 0x16, <<>>)
-    state.transport.write(state.uart_pid, reply)
-    {:noreply, state}
+    {state, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x16, <<>>)}
   end
 
-  defp process_request(_other, state), do: {:noreply, state}
+  defp process_request(_other, state), do: {state, :unsupported_function, nil, nil}
+
+  defp service_error(state, func, code, outcome) do
+    {state, outcome, code, Codec.pack_error_response(state.address, func, code)}
+  end
+
+  defp request_di(%Frame{func: 0x14, raw_data: <<di::bytes-size(4), _::binary>>}),
+    do: DataId.from_wire_bytes(di)
+
+  defp request_di(frame), do: frame.di
+
+  defp link_metadata(transport, uart_pid),
+    do: %{
+      transport: Telemetry.transport_type(transport),
+      role: :slave,
+      slave_pid: self(),
+      transport_pid: uart_pid
+    }
+
+  defp link_event(metadata, trigger, result, started) do
+    {status, reason} =
+      case result do
+        :ok -> {:ok, nil}
+        {:error, reason} -> {:error, reason}
+      end
+
+    Telemetry.emit(
+      [:link, :lifecycle],
+      %{count: 1, duration: System.monotonic_time() - started},
+      Map.merge(metadata, %{trigger: trigger, result: status, reason: reason})
+    )
+  end
 
   defp default_meter_data do
     %{

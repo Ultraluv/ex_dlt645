@@ -1,26 +1,57 @@
 defmodule ExDlt645.Telemetry do
   @moduledoc """
-  Telemetry instrumentation for DL/T 645 requests.
+  DL/T 645 telemetry events. All event names below are prefixed with `[:ex_dlt645]`
+  and all duration measurements use the system's native time unit.
 
-  Emits `[:ex_dlt645, :request, :start]` when a request is dispatched and
-  `[:ex_dlt645, :request, :stop]` when a request completes, fails, or times out.
+  | Suffix | Measurements and metadata |
+  | --- | --- |
+  | `[:request, :start]` | `system_time` and request identifiers, operation, address, function, DI and `timeout_ms`. |
+  | `[:request, :stop]` | `duration`, `monotonic_time`, and available queue, flush, write and reply wait durations and byte counts. Metadata adds `result`, `reason`, `stage`, and `outcome`. |
+  | `[:request, :matching]` | Counts of skipped frames by first mismatch (direction, address, function or DI), decode errors, and bytes returned by the transport read. Includes the request ID. |
+  | `[:link, :lifecycle]` | Count and duration of open, reopen, close, and asynchronous link errors. Metadata adds role, transport, trigger and result. |
+  | `[:transport, :read_interrupted]` | Count of pending TCP readers released by a close, reopen, or socket error. Metadata identifies the transport and owner. |
+  | `[:frame, :decode]` | Count and frame size, with a decode status and value kind. A meter exception includes its error code. |
+  | `[:framer, :discard]` | Nonzero scanner counters per input chunk, partial-frame timeout, or receive flush. Scanner failures count rejected candidates during resynchronization. |
+  | `[:slave, :service]` | Count and duration, with service result, exception code and reply write result. |
+  | `[:wire, :summary]` | Optional master byte counts and direction, enabled with `:frame_summary`. Entries describe transport writes and read chunks. |
+  | `[:virtual_bus, :broadcast]` | Optional counts of bytes, endpoints and recipients, enabled with `VirtualBus.start_link(telemetry: true)`. |
+
+  Start and stop use the same `request_id`, including closed and busy rejections.
+  Broadcast success retains `result: :ok` and has `outcome: :broadcast_written`.
+  Reply wait duration measures time spent obtaining an outcome after the write.
+  Byte counts reflect the transport boundary, which can return framed data on UART.
+  Identifiers such as request IDs, addresses and DIs are diagnostic metadata.
+  These events omit frame payloads, decoded values, and write credentials.
   """
+
+  @doc false
+  def emit(event, measurements, metadata) do
+    :telemetry.execute([:ex_dlt645 | event], measurements, metadata)
+  end
+
+  @doc false
+  def transport_type(ExDlt645.Transport.Virtual), do: :virtual
+  def transport_type(ExDlt645.Transport.Tcp), do: :tcp
+  def transport_type(ExDlt645.Transport.UART), do: :uart
+  def transport_type(_), do: :custom
 
   @doc false
   @spec start(map()) :: integer()
   def start(metadata) do
+    started = System.monotonic_time()
+
     :telemetry.execute(
       [:ex_dlt645, :request, :start],
       %{system_time: System.system_time(:native)},
       metadata
     )
 
-    System.monotonic_time()
+    started
   end
 
   @doc false
-  @spec stop(map(), integer(), term()) :: :ok
-  def stop(metadata, started_at, result) do
+  @spec stop(map(), integer(), term(), map()) :: :ok
+  def stop(metadata, started_at, result, measurements \\ %{}) do
     now = System.monotonic_time()
     {status, reason} = normalize(result)
 
@@ -31,7 +62,7 @@ defmodule ExDlt645.Telemetry do
 
     :telemetry.execute(
       [:ex_dlt645, :request, :stop],
-      %{duration: now - started_at, monotonic_time: now},
+      Map.merge(measurements, %{duration: now - started_at, monotonic_time: now}),
       metadata
     )
   end

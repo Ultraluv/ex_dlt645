@@ -16,7 +16,7 @@ defmodule ExDlt645.VirtualBus do
   @doc "Starts a virtual bus GenServer with the given options."
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name, @default_name)
-    GenServer.start_link(__MODULE__, :ok, name: name)
+    GenServer.start_link(__MODULE__, Keyword.get(opts, :telemetry, false), name: name)
   end
 
   @doc "Retrieves the virtual bus process or starts one if not already running."
@@ -78,8 +78,8 @@ defmodule ExDlt645.VirtualBus do
   end
 
   @impl true
-  def init(:ok) do
-    {:ok, %{peers: MapSet.new(), monitors: %{}}}
+  def init(telemetry) do
+    {:ok, %{peers: MapSet.new(), monitors: %{}, telemetry: telemetry}}
   end
 
   @impl true
@@ -112,8 +112,31 @@ defmodule ExDlt645.VirtualBus do
 
   @impl true
   def handle_cast({:broadcast, sender, data}, state) do
-    for peer <- state.peers, peer != sender, Process.alive?(peer) do
-      send(peer, {:virtual_bus_data, sender, data})
+    recipients =
+      Enum.reduce(state.peers, 0, fn
+        ^sender, count ->
+          count
+
+        peer, count ->
+          if Process.alive?(peer) do
+            send(peer, {:virtual_bus_data, sender, data})
+            count + 1
+          else
+            count
+          end
+      end)
+
+    if state.telemetry do
+      ExDlt645.Telemetry.emit(
+        [:virtual_bus, :broadcast],
+        %{
+          count: 1,
+          bytes: byte_size(data),
+          recipients: recipients,
+          endpoints: MapSet.size(state.peers)
+        },
+        %{bus_pid: self(), sender_pid: sender}
+      )
     end
 
     {:noreply, state}

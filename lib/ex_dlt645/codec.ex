@@ -275,6 +275,68 @@ defmodule ExDlt645.Codec do
     end
   end
 
+  @doc false
+  def parse_frame(binary, metadata) do
+    result = parse_frame(binary)
+    {status, kind, reason, frame_meta} = decode_observation(result)
+
+    ExDlt645.Telemetry.emit(
+      [:frame, :decode],
+      %{count: 1, bytes: byte_size(binary)},
+      Map.merge(
+        metadata,
+        Map.merge(frame_meta, %{decode_status: status, value_kind: kind, reason: reason})
+      )
+    )
+
+    result
+  end
+
+  defp decode_observation({:error, reason}), do: {:error, :none, reason, %{}}
+
+  defp decode_observation({:ok, frame}) do
+    frame_meta = %{
+      direction: frame.dir,
+      frame_address: frame.address,
+      frame_func: frame.func,
+      frame_di: frame.di,
+      meter_error_code: frame.error_code
+    }
+
+    {status, kind, reason} =
+      cond do
+        frame.is_error -> {:meter_error, :none, nil}
+        frame.dir == :master_to_slave -> {:ok, :request, nil}
+        frame.func in [@ctrl_read_data, @ctrl_read_after] -> read_decode_observation(frame)
+        true -> {:ok, value_kind(frame.data_parsed), nil}
+      end
+
+    {status, kind, reason, frame_meta}
+  end
+
+  defp read_decode_observation(%Frame{di: nil}), do: {:error, :none, :missing_di}
+
+  defp read_decode_observation(frame) do
+    kind = value_kind(frame.data_parsed)
+
+    case DataId.lookup(frame.di) do
+      {:error, :unknown_di} ->
+        {:unknown_di, kind, nil}
+
+      {:ok, %{length: length, format: format}}
+      when length > 0 and byte_size(frame.data) < length and format not in [:ascii, :hex] ->
+        {:error, kind, :short_value}
+
+      {:ok, _} ->
+        {:ok, kind, nil}
+    end
+  end
+
+  defp value_kind(nil), do: :none
+  defp value_kind(value) when is_number(value), do: :number
+  defp value_kind(value) when is_binary(value), do: :binary
+  defp value_kind(_value), do: :structured
+
   defp build_frame(preamble_count, addr_bytes, ctrl, encoded_payload) do
     address = BCD.decode_address(addr_bytes)
     dir = if (ctrl &&& 0x80) != 0, do: :slave_to_master, else: :master_to_slave

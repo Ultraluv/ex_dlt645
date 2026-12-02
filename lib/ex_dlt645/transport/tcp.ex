@@ -10,8 +10,11 @@ defmodule ExDlt645.Transport.Tcp do
 
   use GenServer
 
+  alias ExDlt645.Telemetry
+
   defstruct socket: nil,
             owner: nil,
+            session: nil,
             target: nil,
             active: false,
             framing: nil,
@@ -74,14 +77,19 @@ defmodule ExDlt645.Transport.Tcp do
     # Connect to TCP server
     case :gen_tcp.connect(host, port, [:binary, active: true, packet: :raw], timeout) do
       {:ok, socket} ->
+        if state.socket, do: :gen_tcp.close(state.socket)
+        interrupt_reader(state, :closed, :reopen)
+
         new_state = %__MODULE__{
           state
           | socket: socket,
             owner: caller,
+            session: opts[:transport_session],
             target: {host, port},
             active: active,
             framing: framing_mod,
             framing_state: framing_state,
+            waiting_reader: nil,
             rx_buffer: <<>>
         }
 
@@ -94,7 +102,7 @@ defmodule ExDlt645.Transport.Tcp do
 
   def handle_call(:close, _from, %__MODULE__{socket: socket} = state) do
     if socket, do: :gen_tcp.close(socket)
-    cancel_waiting_reader(state)
+    interrupt_reader(state, :closed, :local_close)
     {:reply, :ok, %__MODULE__{state | socket: nil, rx_buffer: <<>>, waiting_reader: nil}}
   end
 
@@ -109,17 +117,23 @@ defmodule ExDlt645.Transport.Tcp do
     end
   end
 
-  def handle_call({:read, timeout}, from, state) do
+  def handle_call({:read, timeout}, {pid, _} = from, state) do
     cond do
       state.rx_buffer != <<>> ->
         data = state.rx_buffer
         {:reply, {:ok, data}, %{state | rx_buffer: <<>>}}
 
+      state.socket == nil ->
+        {:reply, {:error, :closed}, state}
+
+      state.waiting_reader != nil ->
+        {:reply, {:error, :busy}, state}
+
       timeout <= 0 ->
         {:reply, {:ok, ""}, state}
 
       true ->
-        ref = make_ref()
+        ref = Process.monitor(pid)
         timer = Process.send_after(self(), {:read_timeout, ref}, timeout)
         {:noreply, %{state | waiting_reader: {from, ref, timer}}}
     end
@@ -149,7 +163,7 @@ defmodule ExDlt645.Transport.Tcp do
   end
 
   @impl true
-  def handle_info({:tcp, _socket, data}, state) do
+  def handle_info({:tcp, socket, data}, %{socket: socket} = state) do
     if state.active do
       new_state = dispatch_active_data(state, data)
       {:noreply, new_state}
@@ -157,8 +171,9 @@ defmodule ExDlt645.Transport.Tcp do
       new_buffer = state.rx_buffer <> data
 
       case state.waiting_reader do
-        {from, _ref, timer} ->
+        {from, ref, timer} ->
           Process.cancel_timer(timer)
+          Process.demonitor(ref, [:flush])
           GenServer.reply(from, {:ok, new_buffer})
           {:noreply, %{state | rx_buffer: <<>>, waiting_reader: nil}}
 
@@ -168,15 +183,18 @@ defmodule ExDlt645.Transport.Tcp do
     end
   end
 
-  def handle_info({:tcp_closed, _socket}, state) do
-    cancel_waiting_reader(state)
-    if state.active && is_pid(state.owner), do: send(state.owner, {:tcp_closed, self()})
-    {:noreply, %{state | socket: nil}}
+  def handle_info({:tcp_closed, socket}, %{socket: socket} = state) do
+    disconnect(state, :peer_closed, :closed)
+  end
+
+  def handle_info({:tcp_error, socket, reason}, %{socket: socket} = state) do
+    disconnect(state, :io_error, reason)
   end
 
   def handle_info({:read_timeout, ref}, state) do
     case state.waiting_reader do
       {from, ^ref, _timer} ->
+        Process.demonitor(ref, [:flush])
         GenServer.reply(from, {:ok, ""})
         {:noreply, %{state | waiting_reader: nil}}
 
@@ -185,12 +203,20 @@ defmodule ExDlt645.Transport.Tcp do
     end
   end
 
+  def handle_info(
+        {:DOWN, ref, :process, _pid, _reason},
+        %{waiting_reader: {_, ref, timer}} = state
+      ) do
+    Process.cancel_timer(timer)
+    {:noreply, %{state | waiting_reader: nil}}
+  end
+
   def handle_info(_other, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
     if state.socket, do: :gen_tcp.close(state.socket)
-    cancel_waiting_reader(state)
+    interrupt_reader(state, :closed, :shutdown)
     :ok
   end
 
@@ -253,9 +279,34 @@ defmodule ExDlt645.Transport.Tcp do
 
   defp send_to_owner(_owner, _term), do: :ok
 
-  defp cancel_waiting_reader(%{waiting_reader: {_from, _ref, timer}}) when is_reference(timer) do
-    Process.cancel_timer(timer)
+  defp disconnect(state, trigger, reason) do
+    :gen_tcp.close(state.socket)
+    interrupt_reader(state, reason, trigger)
+
+    if state.active and is_pid(state.owner) and trigger == :peer_closed do
+      send(state.owner, {:tcp_closed, self()})
+    end
+
+    if is_pid(state.owner) do
+      send(state.owner, {:ex_dlt645_transport, self(), state.session, trigger, reason})
+    end
+
+    {:noreply, %{state | socket: nil, waiting_reader: nil}}
   end
 
-  defp cancel_waiting_reader(_state), do: :ok
+  defp interrupt_reader(%{waiting_reader: {from, ref, timer}} = state, reason, trigger) do
+    Process.cancel_timer(timer)
+    Process.demonitor(ref, [:flush])
+    GenServer.reply(from, {:error, reason})
+
+    Telemetry.emit([:transport, :read_interrupted], %{count: 1}, %{
+      transport: :tcp,
+      transport_pid: self(),
+      owner_pid: state.owner,
+      reason: reason,
+      trigger: trigger
+    })
+  end
+
+  defp interrupt_reader(_state, _reason, _trigger), do: :ok
 end

@@ -39,7 +39,7 @@
 - **电表从站仿真器 (`ExDlt645.Slave`)**：
   - 内置虚拟电表 GenServer，支持注册各数据项初始数值，自动响应主站读/写/地址读取/校时/冻结等规约指令。
 - **全链路遥测打点 (`ExDlt645.Telemetry`)**：
-  - 原生支持 `:telemetry`，自动记录每笔请求的耗时（RTT）、规约功能码与异常状态。
+  - 通过 `:telemetry` 观测请求终态、链路状态、应答匹配、解码、拆帧和从站服务。
 
 ---
 
@@ -50,7 +50,7 @@
 ```elixir
 def deps do
   [
-    {:ex_dlt645, "~> 0.1.0"}
+    {:ex_dlt645, "~> 0.1.3"}
   ]
 end
 ```
@@ -225,6 +225,35 @@ mix dlt645 -u "FE FE 68 12 90 78 56 34 12 68 11 04 33 34 34 35 6B 16"
 ```
 
 ---
+
+## 遥测（Telemetry）
+
+从 0.1.3 起，可用 `request_id` 关联请求的 `start`、`matching` 和 `stop`。启动主站时可传入 `master_id: "rs485-1"`，默认使用主站 PID。
+
+```elixir
+:telemetry.attach_many(
+  "dlt645-diagnostics",
+  [
+    [:ex_dlt645, :request, :stop],
+    [:ex_dlt645, :request, :matching],
+    [:ex_dlt645, :link, :lifecycle]
+  ],
+  fn event, measurements, metadata, _config ->
+    IO.inspect({event, measurements, metadata})
+  end,
+  nil
+)
+
+# 停止观察时解除绑定
+# :telemetry.detach("dlt645-diagnostics")
+```
+
+- `request.stop` 的 `stage` 和 `reason` 可区分端口关闭、忙、清缓冲失败、写入失败、等待超时、表计异常与主动任务中断。耗时使用 Erlang native 单位，可用 `System.convert_time_unit/3` 转换。广播写入成功的 `outcome` 为 `:broadcast_written`。
+- `request.matching` 汇总方向、地址、功能码和 DI 不匹配的帧，即使最终读取成功也能看到这些计数。`frame.decode` 可区分解码失败和未知 DI 字节串回退。
+- `link.lifecycle` 记录打开、重开、主动关闭、TCP 对端断开与 I/O 错误。`Master.open/1` 保留 `:ok` 返回约定，打开失败的底层原因可从链路事件获取。TCP 对端关闭时，等待中的被动读取返回 `{:error, :closed}`。
+- 主站可用 `frame_summary: true` 开启收发方向和字节数摘要，虚拟总线可用 `telemetry: true` 开启广播计数。事件省略报文载荷、解码值和写入凭据。请求 ID、地址和 DI 适合放在诊断元数据中。
+
+完整事件及字段见 [`ExDlt645.Telemetry`](lib/ex_dlt645/telemetry.ex)。
 
 ## 运行测试套件 (Running Tests)
 
