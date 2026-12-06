@@ -50,7 +50,7 @@
 ```elixir
 def deps do
   [
-    {:ex_dlt645, "~> 0.1.3"}
+    {:ex_dlt645, "~> 0.1.4"}
   ]
 end
 ```
@@ -251,7 +251,8 @@ mix dlt645 -u "FE FE 68 12 90 78 56 34 12 68 11 04 33 34 34 35 6B 16"
 - `request.stop` 的 `stage` 和 `reason` 可区分端口关闭、忙、清缓冲失败、写入失败、等待超时、表计异常与主动任务中断。耗时使用 Erlang native 单位，可用 `System.convert_time_unit/3` 转换。广播写入成功的 `outcome` 为 `:broadcast_written`。
 - `request.matching` 汇总方向、地址、功能码和 DI 不匹配的帧，即使最终读取成功也能看到这些计数。`frame.decode` 可区分解码失败和未知 DI 字节串回退。
 - `link.lifecycle` 记录打开、重开、主动关闭、TCP 对端断开与 I/O 错误。`Master.open/1` 保留 `:ok` 返回约定，打开失败的底层原因可从链路事件获取。TCP 对端关闭时，等待中的被动读取返回 `{:error, :closed}`。
-- 主站可用 `frame_summary: true` 开启收发方向和字节数摘要，虚拟总线可用 `telemetry: true` 开启广播计数。事件省略报文载荷、解码值和写入凭据。请求 ID、地址和 DI 适合放在诊断元数据中。
+- 主站可用 `frame_summary: true` 开启收发方向和字节数摘要，虚拟总线可用 `telemetry: true` 开启广播计数。常规事件省略报文载荷、解码值和写入凭据。请求 ID、地址和 DI 适合放在诊断元数据中。
+- 按需抓包事件 `[:ex_dlt645, :raw_frame]` 默认关闭（零常态开销），可通过 `ExDlt645.Telemetry.set_raw_frame(true)` 或 `ExDlt645.Telemetry.set_raw_frame_owner(pid)`（抓包进程退出时自动关闭）动态开启；仅公开读/广播校时类功能码（`0x08`/`0x11`/`0x12`/`0x13`）输出原始字节，其余写操作/口令类或未知帧自动脱敏为 `bytes: :redacted, redacted?: true`，并自动合并 `telemetry_context`。
 
 完整事件及字段见 [`ExDlt645.Telemetry`](lib/ex_dlt645/telemetry.ex)。
 

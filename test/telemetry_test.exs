@@ -1,5 +1,5 @@
 defmodule ExDlt645.TelemetryTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias ExDlt645.{Codec, Framer, Master, Slave}
   alias ExDlt645.Transport.Virtual
@@ -24,6 +24,7 @@ defmodule ExDlt645.TelemetryTest do
     events =
       Enum.map(
         [
+          [:raw_frame],
           [:request, :start],
           [:request, :stop],
           [:request, :matching],
@@ -72,6 +73,39 @@ defmodule ExDlt645.TelemetryTest do
 
     assert :ok = Master.close(master)
     assert_receive {[:ex_dlt645, :link, :lifecycle], _, %{master_id: ^id, trigger: :local_close}}
+  end
+
+  test "wire capture is opt-in and redacts a write request", %{id: id} do
+    {master, wire} = virtual_pair(id)
+    write = Codec.pack_write_request(@address, @di, <<9>>, <<1, 2, 3, 4>>, <<5, 6, 7, 8>>)
+
+    run_write = fn ->
+      pending = Task.async(fn -> Master.custom_request(master, write, timeout: 500) end)
+      assert {:ok, _} = Virtual.read(wire, 500)
+      assert :ok = Virtual.write(wire, Codec.pack_error_response(@address, 0x14, 2))
+      assert {:error, {:meter_error, 2, _}} = Task.await(pending)
+    end
+
+    run_write.()
+    refute_receive {[:ex_dlt645, :raw_frame], _, _}
+
+    ExDlt645.Telemetry.set_raw_frame_owner(self())
+    on_exit(fn -> ExDlt645.Telemetry.set_raw_frame_owner(nil) end)
+    run_write.()
+
+    assert_receive {[:ex_dlt645, :raw_frame], %{byte_size: size},
+                    %{
+                      master_id: ^id,
+                      direction: :tx,
+                      transport: :virtual,
+                      bytes: :redacted,
+                      redacted?: true
+                    }}
+
+    assert size == byte_size(write)
+
+    assert_receive {[:ex_dlt645, :raw_frame], _,
+                    %{master_id: ^id, direction: :rx, redacted?: true}}
   end
 
   test "successful reply reports skipped address and DI", %{id: id} do

@@ -5,6 +5,12 @@ All notable changes to `ex_dlt645` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-06
+
+### Added
+
+- Opt-in, default-off raw frame telemetry `[:ex_dlt645, :raw_frame]` controlled by `ExDlt645.Telemetry.set_raw_frame/1` and `ExDlt645.Telemetry.set_raw_frame_owner/1` across `ExDlt645.Master` and `ExDlt645.Slave`, automatically redacting non-public/credential-bearing frames (`bytes: :redacted, redacted?: true`).
+
 ## [0.1.3] - 2026-12-02
 
 ### Added

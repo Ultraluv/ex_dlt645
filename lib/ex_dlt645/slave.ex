@@ -21,6 +21,7 @@ defmodule ExDlt645.Slave do
             transport: Transport.Virtual,
             uart_opts: [],
             status: :closed,
+            telemetry_context: %{},
             data: %{},
             framer: %Framer{}
 
@@ -106,6 +107,7 @@ defmodule ExDlt645.Slave do
     status = if result == :ok, do: :open, else: :closed
 
     state = %__MODULE__{
+      telemetry_context: Telemetry.normalize_context(Keyword.get(params, :telemetry_context)),
       address: address,
       tty: tty,
       uart_pid: uart_pid,
@@ -168,6 +170,13 @@ defmodule ExDlt645.Slave do
   end
 
   def handle_info({:circuits_uart, _tty, raw_bytes}, state) when is_binary(raw_bytes) do
+    Telemetry.raw_frame(
+      :rx,
+      Telemetry.transport_type(state.transport),
+      raw_bytes,
+      state.telemetry_context
+    )
+
     # When Framer emits framed packet
     case Codec.parse_frame(raw_bytes, link_metadata(state.transport, state.uart_pid)) do
       {:ok, %Frame{} = frame} ->
@@ -206,9 +215,21 @@ defmodule ExDlt645.Slave do
 
       {write_status, write_reason} =
         case write_result do
-          nil -> {:not_required, nil}
-          :ok -> {:ok, nil}
-          {:error, reason} -> {:error, reason}
+          nil ->
+            {:not_required, nil}
+
+          :ok ->
+            Telemetry.raw_frame(
+              :tx,
+              Telemetry.transport_type(state.transport),
+              response,
+              state.telemetry_context
+            )
+
+            {:ok, nil}
+
+          {:error, reason} ->
+            {:error, reason}
         end
 
       metadata = link_metadata(state.transport, state.uart_pid)

@@ -91,4 +91,73 @@ defmodule ExDlt645.Telemetry do
   defp normalize({:ok, _}), do: {:ok, nil}
   defp normalize({:error, reason}), do: {:error, reason}
   defp normalize(other), do: {:error, other}
+
+  @doc false
+  def normalize_context(context) when is_map(context) do
+    for {key, value} <- context,
+        is_atom(key) or is_binary(key),
+        is_binary(value) or is_atom(value) or is_number(value),
+        into: %{} do
+      {key, value}
+    end
+  end
+
+  def normalize_context(_), do: %{}
+
+  @doc "Enables or disables raw frame telemetry for this library at runtime (default: false)."
+  def set_raw_frame(enabled) when is_boolean(enabled) do
+    :persistent_term.put({__MODULE__, :raw_frame}, enabled)
+  end
+
+  @doc "Enables raw frame telemetry while the given local capture process is alive."
+  def set_raw_frame_owner(owner) when is_pid(owner) and node(owner) == node() do
+    :persistent_term.put({__MODULE__, :raw_frame_owner}, owner)
+  end
+
+  def set_raw_frame_owner(nil) do
+    :persistent_term.erase({__MODULE__, :raw_frame_owner})
+    :ok
+  end
+
+  @doc false
+  def raw_frame_enabled? do
+    :persistent_term.get({__MODULE__, :raw_frame}, false) or
+      case :persistent_term.get({__MODULE__, :raw_frame_owner}, nil) do
+        nil -> false
+        pid -> Process.alive?(pid)
+      end
+  end
+
+  @doc false
+  def raw_frame(direction, transport, bytes, context) do
+    if raw_frame_enabled?() do
+      redacted? = not public_frame?(bytes)
+
+      measurements = %{byte_size: byte_size(bytes)}
+
+      metadata = %{
+        direction: direction,
+        transport: transport,
+        bytes: if(redacted?, do: :redacted, else: bytes),
+        redacted?: redacted?,
+        summary: nil
+      }
+
+      emit([:raw_frame], measurements, Map.merge(context, metadata))
+    end
+
+    :ok
+  end
+
+  # Unknown functions and commands that can carry credentials are redacted.
+  defp public_frame?(<<0xFE, rest::binary>>), do: public_frame?(rest)
+
+  defp public_frame?(
+         <<0x68, _address::48, 0x68, _flags::3, function::5, length, _data::binary-size(length),
+           _checksum, 0x16>>
+       ) do
+    function in [0x08, 0x11, 0x12, 0x13]
+  end
+
+  defp public_frame?(_), do: false
 end

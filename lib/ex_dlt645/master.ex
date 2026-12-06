@@ -209,11 +209,12 @@ defmodule ExDlt645.Master do
     {:ok, uart_pid} = transport.start_link()
     master_id = Keyword.get(params, :master_id, self())
 
-    frame_metadata = %{
-      transport: Telemetry.transport_type(transport),
-      role: :master,
-      master_id: master_id
-    }
+    frame_metadata =
+      Map.merge(Telemetry.normalize_context(Keyword.get(params, :telemetry_context)), %{
+        transport: Telemetry.transport_type(transport),
+        role: :master,
+        master_id: master_id
+      })
 
     state = %__MODULE__{
       parent_pid: parent_pid,
@@ -259,6 +260,7 @@ defmodule ExDlt645.Master do
         meta.func,
         meta.di
       )
+      |> then(&Map.merge(state.frame_metadata, &1))
       |> Map.merge(context)
       |> Map.merge(%{
         command: if(meta.func, do: Codec.func_name(meta.func), else: :custom),
@@ -340,6 +342,7 @@ defmodule ExDlt645.Master do
          {:ok, request} <-
            send_stage(request, :write, fn -> state.transport.write(state.uart_pid, packet) end) do
       request = put_in(request.measurements[:tx_bytes], byte_size(packet))
+      Telemetry.raw_frame(:tx, transport_type(state), packet, request.metadata)
       summarize(state, request, :tx, packet)
 
       case operation do
@@ -575,6 +578,11 @@ defmodule ExDlt645.Master do
   defp read_chunk(chunk, state, framer, deadline, request, rx_bytes, skipped) do
     summarize(state, request, :rx, chunk)
     {_, frames, next_framer} = Framer.remove_framing(chunk, framer)
+
+    if Telemetry.raw_frame_enabled?() do
+      Enum.each(frames, &Telemetry.raw_frame(:rx, transport_type(state), &1, request.metadata))
+    end
+
     rx_bytes = rx_bytes + byte_size(chunk)
 
     case find_reply(frames, request, skipped) do
