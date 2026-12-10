@@ -5,6 +5,19 @@ All notable changes to `ex_dlt645` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-11
+
+### Added
+
+- `ExDlt645.TcpServer` listener-mode TCP slave supporting multiple concurrent `ExDlt645.Master` clients with per-client `ExDlt645.Framer` state, `max_clients`, `idle_timeout_ms`, shared meter data model, and full telemetry (`transport: :tcp`).
+- `ExDlt645.Slave` write-security & configurability options: `:allow_write_address` (default `true`), `:write_mode` (`:memory` | `:read_only` | `:callback`, default `:memory`), `:write_callback`, optional 4-byte `:password` / `:operator_code` verification, and configurable `:preamble_count` (`0..4`, default `4`).
+- `ExDlt645.Slave.state/1` returning a sanitized runtime summary (excluding credentials).
+- Unified per-request `:telemetry_context` support across all `ExDlt645.Master` request APIs (`read_data/4`, `read_address/2`, `write_data/5`, `write_address/4`, `sync_time/3`, `freeze/4`, `custom_request/3`).
+
+### Fixed
+
+- Propagated `:telemetry_context` to all `ExDlt645.Slave` telemetry events (`[:link, :lifecycle]`, `Framer`, `[:frame, :decode]`, `[:slave, :service]`) while preventing custom context keys from overwriting native library metadata in both `ExDlt645.Master` and `ExDlt645.Slave`.
+
 ## [0.1.4] - 2026-12-06
 
 ### Added

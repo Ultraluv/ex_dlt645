@@ -36,10 +36,11 @@
   - **被动模式（Passive）**：同步阻塞调用并等待电表响应。
   - **主动模式（Active）**：异步请求投递，通过消息事件将响应结果流式推送给调用进程。
   - **半双工并发保护**：严格保证同一时刻仅有一个请求处于传输态，具备 `:busy` 保护。
-- **电表从站仿真器 (`ExDlt645.Slave`)**：
-  - 内置虚拟电表 GenServer，支持注册各数据项初始数值，自动响应主站读/写/地址读取/校时/冻结等规约指令。
+- **电表从站仿真器与 TCP 监听从站 (`ExDlt645.Slave` / `ExDlt645.TcpServer`)**：
+  - `ExDlt645.Slave` 支持串口/虚拟总线从站，`ExDlt645.TcpServer` 支持多客户端并发 TCP 监听从站（`max_clients`、`idle_timeout_ms`、每客户端独立分帧）。
+  - 支持写保护与安全钩子（`allow_write_address`、`write_mode: :memory | :read_only | :callback`、`write_callback`、`password`/`operator_code`）、可配置响应前导符数（`preamble_count: 0..4`）与脱敏状态查询 `state/1`。
 - **全链路遥测打点 (`ExDlt645.Telemetry`)**：
-  - 通过 `:telemetry` 观测请求终态、链路状态、应答匹配、解码、拆帧和从站服务。
+  - 通过 `:telemetry` 观测请求终态、链路状态、应答匹配、解码、拆帧和从站服务，支持通道级与全接口单请求级 `:telemetry_context` 透传（不覆盖原生字段）。
 
 ---
 
@@ -50,7 +51,7 @@
 ```elixir
 def deps do
   [
-    {:ex_dlt645, "~> 0.1.4"}
+    {:ex_dlt645, "~> 0.1.5"}
   ]
 end
 ```

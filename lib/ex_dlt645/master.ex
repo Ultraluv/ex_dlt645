@@ -78,12 +78,13 @@ defmodule ExDlt645.Master do
     packet = Codec.pack_read_request(address, di, opts)
     timeout = Keyword.get(opts, :timeout)
 
-    context =
-      opts
-      |> Keyword.get(:telemetry_context, %{})
-      |> Map.take([:channel_id, :device_id, :point_id, :config_revision, :poll_tier])
-
-    meta = %{address: address, di: di, func: 0x11, match_read: true, telemetry_context: context}
+    meta = %{
+      address: address,
+      di: di,
+      func: 0x11,
+      match_read: true,
+      telemetry_context: request_telemetry_context(opts)
+    }
 
     case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{} = frame} ->
@@ -107,7 +108,13 @@ defmodule ExDlt645.Master do
   def read_address(pid, opts \\ []) do
     packet = Codec.pack_read_address_request(opts)
     timeout = Keyword.get(opts, :timeout)
-    meta = %{address: "AAAAAAAAAAAA", di: nil, func: 0x13}
+
+    meta = %{
+      address: "AAAAAAAAAAAA",
+      di: nil,
+      func: 0x13,
+      telemetry_context: request_telemetry_context(opts)
+    }
 
     case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{} = frame} ->
@@ -128,7 +135,13 @@ defmodule ExDlt645.Master do
     op = Keyword.get(opts, :operator_code, <<0, 0, 0, 0>>)
     packet = Codec.pack_write_request(address, di, data_payload, pwd, op, opts)
     timeout = Keyword.get(opts, :timeout)
-    meta = %{address: address, di: di, func: 0x14}
+
+    meta = %{
+      address: address,
+      di: di,
+      func: 0x14,
+      telemetry_context: request_telemetry_context(opts)
+    }
 
     case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{} = frame} ->
@@ -146,7 +159,13 @@ defmodule ExDlt645.Master do
   def write_address(pid, old_address, new_address, opts \\ []) do
     packet = Codec.pack_write_address_request(old_address, new_address, opts)
     timeout = Keyword.get(opts, :timeout)
-    meta = %{address: old_address, di: nil, func: 0x15}
+
+    meta = %{
+      address: old_address,
+      di: nil,
+      func: 0x15,
+      telemetry_context: request_telemetry_context(opts)
+    }
 
     case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{}} -> :ok
@@ -162,7 +181,13 @@ defmodule ExDlt645.Master do
   def sync_time(pid, datetime, opts \\ []) do
     packet = Codec.pack_sync_time_request(datetime, opts)
     timeout = Keyword.get(opts, :timeout, 1_000)
-    meta = %{address: "999999999999", di: nil, func: 0x08}
+
+    meta = %{
+      address: "999999999999",
+      di: nil,
+      func: 0x08,
+      telemetry_context: request_telemetry_context(opts)
+    }
 
     # Broadcast commands usually don't have slave reply on RS-485
     dispatch(pid, :broadcast, meta, packet, timeout)
@@ -175,7 +200,13 @@ defmodule ExDlt645.Master do
   def freeze(pid, address, freeze_time_bytes, opts \\ []) do
     packet = Codec.pack_freeze_request(address, freeze_time_bytes, opts)
     timeout = Keyword.get(opts, :timeout)
-    meta = %{address: address, di: nil, func: 0x16}
+
+    meta = %{
+      address: address,
+      di: nil,
+      func: 0x16,
+      telemetry_context: request_telemetry_context(opts)
+    }
 
     case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{}} -> :ok
@@ -189,8 +220,21 @@ defmodule ExDlt645.Master do
   @spec custom_request(master_ref(), binary(), keyword()) :: {:ok, Frame.t()} | {:error, term()}
   def custom_request(pid, raw_packet, opts \\ []) do
     timeout = Keyword.get(opts, :timeout)
-    meta = %{address: "custom", di: nil, func: nil}
+
+    meta = %{
+      address: "custom",
+      di: nil,
+      func: nil,
+      telemetry_context: request_telemetry_context(opts)
+    }
+
     dispatch(pid, :request, meta, raw_packet, timeout)
+  end
+
+  defp request_telemetry_context(opts) do
+    opts
+    |> Keyword.get(:telemetry_context, %{})
+    |> Telemetry.normalize_context()
   end
 
   # =========================================================================
@@ -250,8 +294,9 @@ defmodule ExDlt645.Master do
     received_at = System.monotonic_time()
     timeout = custom_timeout || state.timeout
     {context, meta} = Map.pop(meta, :telemetry_context, %{})
+    request_context = Telemetry.normalize_context(context)
 
-    metadata =
+    native_metadata =
       Telemetry.request_metadata(
         transport_type(state),
         :master,
@@ -260,8 +305,6 @@ defmodule ExDlt645.Master do
         meta.func,
         meta.di
       )
-      |> then(&Map.merge(state.frame_metadata, &1))
-      |> Map.merge(context)
       |> Map.merge(%{
         command: if(meta.func, do: Codec.func_name(meta.func), else: :custom),
         operation: operation,
@@ -272,6 +315,11 @@ defmodule ExDlt645.Master do
         normalized_di: if(meta.di != nil, do: DataId.to_integer(meta.di)),
         timeout_ms: timeout
       })
+
+    metadata =
+      state.frame_metadata
+      |> Map.merge(request_context)
+      |> Map.merge(native_metadata)
 
     started = Telemetry.start(metadata)
 
