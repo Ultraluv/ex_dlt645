@@ -74,6 +74,13 @@ defmodule ExDlt645.TcpServer do
     GenServer.call(pid, {:set_value, di_int, value})
   end
 
+  @doc "Atomically sets multiple `{di, value}` entries in the meter's internal state."
+  @spec set_values(server_ref(), Enumerable.t()) :: :ok
+  def set_values(pid, entries) when is_map(entries) or is_list(entries) do
+    normalized = Map.new(entries, fn {di, value} -> {DataId.to_integer(di), value} end)
+    GenServer.call(pid, {:set_values, normalized})
+  end
+
   @doc "Retrieves the value for a given Data Identifier from the meter's internal state."
   @spec get_value(server_ref(), non_neg_integer() | binary() | String.t()) ::
           {:ok, term()} | :error
@@ -131,7 +138,7 @@ defmodule ExDlt645.TcpServer do
       {:ok, listen_socket} ->
         {:ok, bound_port} = :inet.port(listen_socket)
         server_pid = self()
-        acceptor_pid = spawn_link(fn -> accept_loop(listen_socket, server_pid) end)
+        acceptor_pid = spawn_link(fn -> accept_loop(listen_socket, server_pid, 50) end)
 
         state = %__MODULE__{
           address: common.address,
@@ -174,6 +181,10 @@ defmodule ExDlt645.TcpServer do
   @impl true
   def handle_call({:set_value, di, value}, _from, state) do
     {:reply, :ok, %{state | data: Map.put(state.data, di, value)}}
+  end
+
+  def handle_call({:set_values, updates}, _from, state) do
+    {:reply, :ok, %{state | data: Map.merge(state.data, updates)}}
   end
 
   def handle_call({:get_value, di}, _from, state) do
@@ -273,6 +284,12 @@ defmodule ExDlt645.TcpServer do
     {:noreply, drop_client(state, socket, :idle_timeout, {:error, :idle_timeout})}
   end
 
+  def handle_info({:write_callback_done, socket, frame, req, started, cb_result}, state) do
+    {next, outcome, error_code, response} = Slave.finish_write_callback(state, req, cb_result)
+    next = send_and_report(next, socket, frame, outcome, error_code, response, started)
+    {:noreply, next}
+  end
+
   def handle_info(_other, state), do: {:noreply, state}
 
   @impl true
@@ -296,7 +313,7 @@ defmodule ExDlt645.TcpServer do
   # Internal Helpers
   # =========================================================================
 
-  defp accept_loop(listen_socket, server_pid) do
+  defp accept_loop(listen_socket, server_pid, backoff_ms) do
     case :gen_tcp.accept(listen_socket) do
       {:ok, client_socket} ->
         case :gen_tcp.controlling_process(client_socket, server_pid) do
@@ -307,13 +324,14 @@ defmodule ExDlt645.TcpServer do
             :gen_tcp.close(client_socket)
         end
 
-        accept_loop(listen_socket, server_pid)
+        accept_loop(listen_socket, server_pid, 50)
 
       {:error, :closed} ->
         :ok
 
       {:error, _reason} ->
-        accept_loop(listen_socket, server_pid)
+        Process.sleep(backoff_ms)
+        accept_loop(listen_socket, server_pid, min(backoff_ms * 2, 500))
     end
   end
 
@@ -344,41 +362,75 @@ defmodule ExDlt645.TcpServer do
   defp handle_incoming_frame(%Frame{} = frame, socket, state) do
     if BCD.address_match?(state.address, frame.address) do
       started = System.monotonic_time()
-      {next, outcome, error_code, response} = Slave.process_request(frame, state)
-      write_result = if response, do: :gen_tcp.send(socket, response)
 
-      {write_status, write_reason} =
-        case write_result do
-          nil ->
-            {:not_required, nil}
+      case Slave.prepare_async_write_callback(frame, state) do
+        {:async, cb, req} ->
+          server_pid = self()
 
-          :ok ->
-            Telemetry.raw_frame(:tx, :tcp, response, state.telemetry_context)
-            {:ok, nil}
+          spawn(fn ->
+            cb_result =
+              try do
+                cb.(req)
+              rescue
+                _ -> :callback_exception
+              catch
+                _, _ -> :callback_exception
+              end
 
-          {:error, reason} ->
-            {:error, reason}
-        end
+            send(server_pid, {:write_callback_done, socket, frame, req, started, cb_result})
+          end)
 
-      Telemetry.emit(
-        [:slave, :service],
-        %{count: 1, duration: System.monotonic_time() - started},
-        Map.merge(link_metadata(state, socket), %{
-          address: next.address,
-          func: frame.func,
-          di: Slave.request_di(frame),
-          result: outcome,
-          meter_error_code: error_code,
-          write_result: write_status,
-          reason: write_reason,
-          responded: write_status == :ok
-        })
-      )
+          state
 
-      next
+        {:sync, {next, outcome, error_code, response}} ->
+          send_and_report(next, socket, frame, outcome, error_code, response, started)
+
+        :not_async ->
+          {next, outcome, error_code, response} = Slave.process_request(frame, state)
+          send_and_report(next, socket, frame, outcome, error_code, response, started)
+      end
     else
       state
     end
+  end
+
+  defp send_and_report(next, socket, frame, outcome, error_code, response, started) do
+    write_result =
+      if response && Map.has_key?(next.clients, socket) do
+        :gen_tcp.send(socket, response)
+      else
+        nil
+      end
+
+    {write_status, write_reason} =
+      case write_result do
+        nil ->
+          {:not_required, nil}
+
+        :ok ->
+          Telemetry.raw_frame(:tx, :tcp, response, next.telemetry_context)
+          {:ok, nil}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+
+    Telemetry.emit(
+      [:slave, :service],
+      %{count: 1, duration: System.monotonic_time() - started},
+      Map.merge(link_metadata(next, socket), %{
+        address: next.address,
+        func: frame.func,
+        di: Slave.request_di(frame),
+        result: outcome,
+        meter_error_code: error_code,
+        write_result: write_status,
+        reason: write_reason,
+        responded: write_status == :ok
+      })
+    )
+
+    next
   end
 
   defp drop_client(state, socket, trigger, result) do

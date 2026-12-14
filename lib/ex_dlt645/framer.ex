@@ -12,11 +12,17 @@ defmodule ExDlt645.Framer do
 
   alias ExDlt645.{Codec, Telemetry}
 
-  defstruct buffer: <<>>, telemetry: nil
+  defstruct buffer: <<>>, telemetry: nil, max_preamble_bytes: 16
 
   @impl true
   def init(args) do
-    {:ok, %__MODULE__{telemetry: if(is_list(args), do: args[:telemetry])}}
+    opts = if is_list(args), do: args, else: []
+    max_preamble = Keyword.get(opts, :max_preamble_bytes, 16)
+
+    max_preamble =
+      if is_integer(max_preamble) and max_preamble >= 0, do: max_preamble, else: 16
+
+    {:ok, %__MODULE__{telemetry: Keyword.get(opts, :telemetry), max_preamble_bytes: max_preamble}}
   end
 
   @impl true
@@ -24,7 +30,9 @@ defmodule ExDlt645.Framer do
 
   @impl true
   def remove_framing(data, state) do
-    {{emitted, discarded}, buffer} = scan(state.buffer <> data, {[], %{}})
+    {{emitted, discarded}, buffer} =
+      scan(state.buffer <> data, {[], %{}}, state.max_preamble_bytes)
+
     report(state, discarded)
     new_state = %{state | buffer: buffer}
 
@@ -53,33 +61,44 @@ defmodule ExDlt645.Framer do
   def flush(_direction, state), do: state
 
   # Internal scanner
-  defp scan(<<>>, acc), do: {acc, <<>>}
+  defp scan(<<>>, acc, _max_preamble), do: {acc, <<>>}
 
-  # Skip leading 0xFE preambles while searching for 0x68
-  defp scan(<<0xFE, _rest::binary>> = buffer, acc) do
+  # Skip leading 0xFE preambles while searching for 0x68, bounding consecutive 0xFE bytes
+  defp scan(<<0xFE, _rest::binary>> = buffer, acc, max_preamble) do
     case preamble_end(buffer, 0) do
+      {<<0x68, _::binary>> = candidate_start, offset} when offset > max_preamble ->
+        dropped = offset - max_preamble
+        trimmed_buffer = :binary.copy(<<0xFE>>, max_preamble) <> candidate_start
+        acc = count_by(acc, :excess_preamble_bytes, dropped)
+        scan_from_68(candidate_start, trimmed_buffer, max_preamble, acc, max_preamble)
+
       {<<0x68, _::binary>> = candidate_start, offset} ->
-        scan_from_68(candidate_start, buffer, offset, acc)
+        scan_from_68(candidate_start, buffer, offset, acc, max_preamble)
+
+      {<<>>, offset} when offset > max_preamble ->
+        dropped = offset - max_preamble
+        acc = count_by(acc, :excess_preamble_bytes, dropped)
+        {acc, :binary.copy(<<0xFE>>, max_preamble)}
 
       {<<>>, _offset} ->
         {acc, buffer}
 
       {remaining, _offset} ->
-        scan(remaining, acc)
+        scan(remaining, acc, max_preamble)
     end
   end
 
   # Not starting with 0xFE: search for 0x68
-  defp scan(<<0x68, _::binary>> = buffer, acc) do
-    scan_from_68(buffer, buffer, 0, acc)
+  defp scan(<<0x68, _::binary>> = buffer, acc, max_preamble) do
+    scan_from_68(buffer, buffer, 0, acc, max_preamble)
   end
 
   # Noise byte before 0x68/0xFE: drop one byte and resync
-  defp scan(<<_noise, rest::binary>>, acc) do
-    scan(rest, count(acc, :noise_bytes))
+  defp scan(<<_noise, rest::binary>>, acc, max_preamble) do
+    scan(rest, count(acc, :noise_bytes), max_preamble)
   end
 
-  defp scan_from_68(from_68, full_buffer, prefix_len, acc) do
+  defp scan_from_68(from_68, full_buffer, prefix_len, acc, max_preamble) do
     # Min length from 0x68: 0x68 + addr(6) + 0x68 + ctrl(1) + len(1) + cs(1) + 0x16 = 12 bytes
     if byte_size(from_68) < 10 do
       # Need at least 10 bytes to read `len` byte
@@ -100,18 +119,18 @@ defmodule ExDlt645.Framer do
             case validate_frame(frame_body_with_cs_end, len) do
               :ok ->
                 {frames, counters} = acc
-                scan(rest, {[candidate | frames], counters})
+                scan(rest, {[candidate | frames], counters}, max_preamble)
 
               reason ->
                 <<_start, next_buffer::binary>> = from_68
-                scan(next_buffer, count(acc, reason))
+                scan(next_buffer, count(acc, reason), max_preamble)
             end
           end
 
         _ ->
           # Skip the preamble and rejected start byte before scanning again.
           <<_start, next_buffer::binary>> = from_68
-          scan(next_buffer, count(acc, :bad_second_delimiter))
+          scan(next_buffer, count(acc, :bad_second_delimiter), max_preamble)
       end
     end
   end
@@ -128,6 +147,9 @@ defmodule ExDlt645.Framer do
   end
 
   defp count({frames, counts}, key), do: {frames, Map.update(counts, key, 1, &(&1 + 1))}
+
+  defp count_by({frames, counts}, key, delta),
+    do: {frames, Map.update(counts, key, delta, &(&1 + delta))}
 
   defp report(%{telemetry: metadata}, counts) when is_map(metadata) and map_size(counts) > 0 do
     Telemetry.emit([:framer, :discard], counts, metadata)

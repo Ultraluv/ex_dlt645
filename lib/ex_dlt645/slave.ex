@@ -76,6 +76,13 @@ defmodule ExDlt645.Slave do
     GenServer.call(pid, {:set_value, di_int, value})
   end
 
+  @doc "Atomically sets multiple `{di, value}` entries in the meter's internal state."
+  @spec set_values(slave_ref(), Enumerable.t()) :: :ok
+  def set_values(pid, entries) when is_map(entries) or is_list(entries) do
+    normalized = Map.new(entries, fn {di, value} -> {DataId.to_integer(di), value} end)
+    GenServer.call(pid, {:set_values, normalized})
+  end
+
   @doc "Retrieves the value for a given Data Identifier from the meter's internal state."
   @spec get_value(slave_ref(), non_neg_integer() | binary() | String.t()) ::
           {:ok, term()} | :error
@@ -155,6 +162,10 @@ defmodule ExDlt645.Slave do
   def handle_call({:set_value, di, value}, _from, state) do
     new_data = Map.put(state.data, di, value)
     {:reply, :ok, %{state | data: new_data}}
+  end
+
+  def handle_call({:set_values, updates}, _from, state) do
+    {:reply, :ok, %{state | data: Map.merge(state.data, updates)}}
   end
 
   def handle_call({:get_value, di}, _from, state) do
@@ -432,28 +443,72 @@ defmodule ExDlt645.Slave do
     end
   end
 
-  defp invoke_write_callback(%{write_callback: cb} = state, req) when is_function(cb, 1) do
+  @doc false
+  def prepare_async_write_callback(
+        %Frame{
+          func: 0x14,
+          raw_data:
+            <<di_wire::bytes-size(4), req_password::bytes-size(4), req_operator::bytes-size(4),
+              value::binary>>
+        },
+        %{write_mode: :callback, write_callback: cb} = state
+      )
+      when is_function(cb, 1) do
+    di = DataId.from_wire_bytes(di_wire)
+
+    case DataId.decode_value(di, value) do
+      {:ok, parsed} ->
+        if credentials_valid?(state, req_password, req_operator) do
+          req = %{
+            address: state.address,
+            di: di,
+            password: req_password,
+            operator_code: req_operator,
+            value: parsed,
+            raw_value: value
+          }
+
+          {:async, cb, req}
+        else
+          {:sync, service_error(state, 0x14, 0x04, :unauthorized)}
+        end
+
+      {:error, _} ->
+        {:sync, {state, :invalid_payload, nil, nil}}
+    end
+  end
+
+  def prepare_async_write_callback(_frame, _state), do: :not_async
+
+  @doc false
+  def finish_write_callback(state, req, cb_result) do
     pack_opts = [preamble_count: state.preamble_count]
 
-    try do
-      case cb.(req) do
-        :ok ->
-          {state, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x14, <<>>, pack_opts)}
+    case cb_result do
+      :ok ->
+        {state, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x14, <<>>, pack_opts)}
 
-        {:ok, stored_value} ->
-          next = %{state | data: Map.put(state.data, req.di, stored_value)}
-          {next, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x14, <<>>, pack_opts)}
+      {:ok, stored_value} ->
+        next = %{state | data: Map.put(state.data, req.di, stored_value)}
+        {next, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x14, <<>>, pack_opts)}
 
-        {:error, error_code} when is_integer(error_code) and error_code in 0..255 ->
-          service_error(state, 0x14, error_code, :callback_rejected)
+      {:error, error_code} when is_integer(error_code) and error_code in 0..255 ->
+        service_error(state, 0x14, error_code, :callback_rejected)
 
-        _other ->
-          service_error(state, 0x14, 0x01, :callback_error)
-      end
-    rescue
-      _ ->
+      _other ->
         service_error(state, 0x14, 0x01, :callback_error)
     end
+  end
+
+  defp invoke_write_callback(%{write_callback: cb} = state, req) when is_function(cb, 1) do
+    cb_result =
+      try do
+        cb.(req)
+      rescue
+        _ -> :callback_exception
+      end
+
+    finish_write_callback(state, req, cb_result)
   end
 
   defp invoke_write_callback(state, _req) do

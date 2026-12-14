@@ -5,6 +5,18 @@ All notable changes to `ex_dlt645` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-14
+
+### Added
+
+- `ExDlt645.Slave.set_values/2` and `ExDlt645.TcpServer.set_values/2` for atomic batch updates of multiple `{di, value}` entries.
+
+### Fixed
+
+- Bounded consecutive leading `0xFE` preamble bytes in `ExDlt645.Framer` (`:max_preamble_bytes`, default `16`) to prevent unbounded buffer growth while still decoding subsequent valid frames.
+- Added bounded backoff (`50ms..500ms`) on transient `:gen_tcp.accept/1` errors in `ExDlt645.TcpServer`.
+- Executed `write_callback` asynchronously off the `ExDlt645.TcpServer` GenServer loop so slow callbacks do not block concurrent reads or `set_value`/`set_values`.
+
 ## [0.1.5] - 2026-12-11
 
 ### Added
