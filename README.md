@@ -51,7 +51,7 @@
 ```elixir
 def deps do
   [
-    {:ex_dlt645, "~> 0.1.6"}
+    {:ex_dlt645, "~> 0.1.7"}
   ]
 end
 ```

@@ -5,6 +5,17 @@ All notable changes to `ex_dlt645` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-21
+
+### Fixed
+
+- **Serial Framer Resync & Deadline Frame Recovery (ISSUE-38)**:
+  - Upgraded `ExDlt645.Framer` timeout handling (`frame_timeout/1`) to resynchronize past stalled/fake `0x68` headers (including leading `0xFE` preambles), rescue all trapped valid frames in order, and report resync discard counts while preserving `{:partial, buffer}` fallback when no valid frame is recovered.
+  - Updated `ExDlt645.Master` timeout handling (both passive and active modes) to run final deadline resync via `ExDlt645.Framer` (`frame_timeout/1`) and accept rescued valid/error responses without prematurely discarding legitimately fragmented responses.
+  - Added default `rx_framing_timeout: 500` on `ExDlt645.Slave` UART open and implemented `rx_framing_timeout` timer support in `ExDlt645.Transport.Virtual` so slaves automatically self-heal from fake high-length headers.
+- **RS-485 Echo & Crosstalk Filtering for All Standard Commands (ISSUE-39)**:
+  - Extended `ExDlt645.Master` response matching (`direction`, `address`, `function`, and `di` for `0x11`) to all standard requests (`0x11`, `0x13`, `0x14`, `0x15`, `0x16`), filtering half-duplex RS-485 local echoes and wrong-meter/wrong-function frames into `[:ex_dlt645, :request, :matching]` while preserving `custom_request/3` passthrough compatibility.
+
 ## [0.1.6] - 2026-12-14
 
 ### Added

@@ -131,6 +131,7 @@ defmodule ExDlt645.Slave do
       uart_opts
       |> Keyword.put(:active, true)
       |> Keyword.put_new(:speed, 2400)
+      |> Keyword.put_new(:rx_framing_timeout, 500)
       |> Keyword.put_new(:framing, {Framer, telemetry: metadata})
 
     started = System.monotonic_time()

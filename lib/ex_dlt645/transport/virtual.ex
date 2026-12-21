@@ -18,6 +18,8 @@ defmodule ExDlt645.Transport.Virtual do
             active: false,
             framing: nil,
             framing_state: nil,
+            rx_framing_timeout: 0,
+            framing_timer: nil,
             rx_buffer: <<>>,
             waiting_reader: nil
 
@@ -72,10 +74,13 @@ defmodule ExDlt645.Transport.Virtual do
   def handle_call({:open, tty, opts}, {caller, _ref}, %__MODULE__{} = state) do
     bus = resolve_bus(tty, opts)
     active = Keyword.get(opts, :active, false)
+    rx_framing_timeout = Keyword.get(opts, :rx_framing_timeout, 0)
     {framing_mod, framing_state} = init_framing(opts[:framing])
 
     case VirtualBus.attach(bus, self()) do
       :ok ->
+        cancel_framing_timer(state)
+
         new_state = %__MODULE__{
           state
           | owner: caller,
@@ -84,6 +89,8 @@ defmodule ExDlt645.Transport.Virtual do
             active: active,
             framing: framing_mod,
             framing_state: framing_state,
+            rx_framing_timeout: rx_framing_timeout,
+            framing_timer: nil,
             rx_buffer: <<>>,
             waiting_reader: nil
         }
@@ -98,7 +105,10 @@ defmodule ExDlt645.Transport.Virtual do
   def handle_call(:close, _from, %__MODULE__{} = state) do
     if state.bus, do: VirtualBus.detach(state.bus, self())
     cancel_waiting_reader(state)
-    {:reply, :ok, %__MODULE__{state | bus: nil, rx_buffer: <<>>, waiting_reader: nil}}
+    cancel_framing_timer(state)
+
+    {:reply, :ok,
+     %__MODULE__{state | bus: nil, rx_buffer: <<>>, waiting_reader: nil, framing_timer: nil}}
   end
 
   def handle_call({:write, data}, _from, state) do
@@ -180,12 +190,30 @@ defmodule ExDlt645.Transport.Virtual do
     end
   end
 
+  def handle_info(:rx_framing_timeout, %{framing: mod, framing_state: fstate} = state)
+      when not is_nil(mod) do
+    case mod.frame_timeout(fstate) do
+      {:ok, messages, new_fstate} ->
+        for msg <- messages do
+          send_to_owner(state.owner, state.tty, msg)
+        end
+
+        {:noreply, %{state | framing_state: new_fstate, framing_timer: nil}}
+
+      _ ->
+        {:noreply, %{state | framing_timer: nil}}
+    end
+  end
+
+  def handle_info(:rx_framing_timeout, state), do: {:noreply, %{state | framing_timer: nil}}
+
   def handle_info(_other, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
     if state.bus, do: VirtualBus.detach(state.bus, self())
     cancel_waiting_reader(state)
+    cancel_framing_timer(state)
     :ok
   end
 
@@ -222,21 +250,42 @@ defmodule ExDlt645.Transport.Virtual do
   end
 
   defp dispatch_active_data(%{framing: mod, framing_state: fstate} = state, data) do
+    cancel_framing_timer(state)
+
     case mod.remove_framing(data, fstate) do
       {:ok, messages, new_fstate} ->
         for msg <- messages do
           send_to_owner(state.owner, state.tty, msg)
         end
 
-        %{state | framing_state: new_fstate}
+        timer = maybe_schedule_framing_timer(state.rx_framing_timeout, new_fstate)
+        %{state | framing_state: new_fstate, framing_timer: timer}
 
-      {:in_frame, _messages, new_fstate} ->
-        %{state | framing_state: new_fstate}
+      {:in_frame, messages, new_fstate} ->
+        for msg <- messages do
+          send_to_owner(state.owner, state.tty, msg)
+        end
+
+        timer = maybe_schedule_framing_timer(state.rx_framing_timeout, new_fstate)
+        %{state | framing_state: new_fstate, framing_timer: timer}
 
       _ ->
-        state
+        %{state | framing_timer: nil}
     end
   end
+
+  defp maybe_schedule_framing_timer(timeout, %{buffer: buffer})
+       when is_integer(timeout) and timeout > 0 and is_binary(buffer) and byte_size(buffer) > 0 do
+    Process.send_after(self(), :rx_framing_timeout, timeout)
+  end
+
+  defp maybe_schedule_framing_timer(_timeout, _fstate), do: nil
+
+  defp cancel_framing_timer(%{framing_timer: timer}) when is_reference(timer) do
+    Process.cancel_timer(timer)
+  end
+
+  defp cancel_framing_timer(_state), do: :ok
 
   defp send_to_owner(owner, tty, term) when is_pid(owner) do
     send(owner, {:circuits_uart, tty, term})

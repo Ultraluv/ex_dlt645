@@ -162,6 +162,7 @@ defmodule ExDlt645.Master do
 
     meta = %{
       address: old_address,
+      new_address: new_address,
       di: nil,
       func: 0x15,
       telemetry_context: request_telemetry_context(opts)
@@ -601,9 +602,27 @@ defmodule ExDlt645.Master do
 
     case read do
       {:ok, <<>>} ->
-        Framer.frame_timeout(framer)
-        stage = if skipped.decode_error > 0, do: :decode, else: :wait_timeout
-        {{:error, :timeout}, stage, rx_bytes, skipped}
+        {:ok, terms, _next_framer} = Framer.frame_timeout(framer)
+        frames = Enum.filter(terms, &is_binary/1)
+
+        if frames != [] and Telemetry.raw_frame_enabled?() do
+          Enum.each(
+            frames,
+            &Telemetry.raw_frame(:rx, transport_type(state), &1, request.metadata)
+          )
+        end
+
+        case find_reply(frames, request, skipped) do
+          {nil, counts} ->
+            stage = if counts.decode_error > 0, do: :decode, else: :wait_timeout
+            {{:error, :timeout}, stage, rx_bytes, counts}
+
+          {%Frame{is_error: true, error_code: code}, counts} ->
+            {{:error, {:meter_error, code, Codec.error_reason(code)}}, :meter, rx_bytes, counts}
+
+          {frame, counts} ->
+            {{:ok, frame}, :reply, rx_bytes, counts}
+        end
 
       {:ok, {:partial, chunk}} when state.transport == Transport.UART ->
         # The UART framer has timed out and already reported these bytes.
@@ -670,17 +689,51 @@ defmodule ExDlt645.Master do
     end)
   end
 
-  defp mismatch(frame, %{match_read: true, address: address, di: di, func: func}) do
+  defp mismatch(_frame, %{func: nil}), do: nil
+
+  defp mismatch(frame, %{func: 0x13}) do
     cond do
       frame.dir != :slave_to_master -> :direction
-      not BCD.address_match?(frame.address, String.trim(address)) -> :address
-      frame.func != func -> :function
-      not frame.is_error and frame.di != DataId.to_integer(di) -> :di
+      frame.func != 0x13 -> :function
+      not valid_slave_address?(frame.address) -> :address
       true -> nil
     end
   end
 
+  defp mismatch(frame, %{func: func, address: address} = meta) when is_integer(func) do
+    cond do
+      frame.dir != :slave_to_master ->
+        :direction
+
+      not address_matches?(frame.address, address, meta) ->
+        :address
+
+      frame.func != func ->
+        :function
+
+      func == 0x11 and Map.get(meta, :match_read, false) and not frame.is_error and
+          frame.di != DataId.to_integer(meta.di) ->
+        :di
+
+      true ->
+        nil
+    end
+  end
+
   defp mismatch(_frame, _meta), do: nil
+
+  defp address_matches?(frame_addr, expected_addr, %{func: 0x15, new_address: new_addr})
+       when is_binary(new_addr) do
+    BCD.address_match?(frame_addr, String.trim(expected_addr)) or
+      BCD.address_match?(frame_addr, String.trim(new_addr))
+  end
+
+  defp address_matches?(frame_addr, expected_addr, _meta) do
+    BCD.address_match?(frame_addr, String.trim(expected_addr))
+  end
+
+  defp valid_slave_address?(addr) when is_binary(addr), do: byte_size(String.trim(addr)) > 0
+  defp valid_slave_address?(_), do: false
 
   defp apply_scaling(val, di, opts) when is_float(val) do
     scaled =
