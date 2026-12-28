@@ -9,6 +9,7 @@ defmodule ExDlt645.Frame do
     is_error: false,
     has_next: false,
     di: nil,
+    seq: nil,
     data: <<>>,
     data_parsed: nil,
     raw_data: <<>>,
@@ -24,6 +25,7 @@ defmodule ExDlt645.Frame do
           is_error: boolean(),
           has_next: boolean(),
           di: non_neg_integer() | nil,
+          seq: byte() | nil,
           data: binary(),
           data_parsed: term(),
           raw_data: binary(),
@@ -76,14 +78,16 @@ defmodule ExDlt645.Codec do
   @spec func_name(byte()) :: atom()
   def func_name(func), do: Map.get(@ctrl_names, func, :unknown)
 
-  @error_flags %{
-    0x01 => :other_error,
-    0x02 => :repeat_programming,
-    0x04 => :password_error,
-    0x08 => :rate_error,
-    0x10 => :time_error,
-    0x20 => :data_not_exist
-  }
+  # DL/T 645-2007 Table 2 exception error bitmask (ERR)
+  @error_bits [
+    {0x01, :other_error},
+    {0x02, :no_requested_data},
+    {0x04, :password_error},
+    {0x08, :baud_rate_cannot_change},
+    {0x10, :timezone_overflow},
+    {0x20, :day_period_overflow},
+    {0x40, :tariff_overflow}
+  ]
 
   @doc "Calculates the modulo 256 checksum over the given binary."
   @spec checksum(binary()) :: byte()
@@ -118,6 +122,22 @@ defmodule ExDlt645.Codec do
   def pack_read_request(address, di, opts \\ []) do
     di_wire = DataId.to_wire_bytes(di)
     pack_frame(address, @ctrl_read_data, di_wire, opts)
+  end
+
+  @doc """
+  Packs a read subsequent/follow-up data request frame (0x12).
+  `seq` is the 1-byte frame sequence number (`1..255`).
+  """
+  @spec pack_read_after_request(
+          String.t(),
+          non_neg_integer() | binary() | String.t(),
+          byte(),
+          keyword()
+        ) :: binary()
+  def pack_read_after_request(address, di, seq, opts \\ [])
+      when is_integer(seq) and seq in 0..255 do
+    di_wire = DataId.to_wire_bytes(di)
+    pack_frame(address, @ctrl_read_after, <<di_wire::bytes-size(4), seq::8>>, opts)
   end
 
   @doc """
@@ -176,6 +196,28 @@ defmodule ExDlt645.Codec do
     pack_frame("999999999999", @ctrl_sync_time, datetime_bytes, opts)
   end
 
+  # DL/T 645-2007 Section 6.5.6 baud rate feature byte (Z)
+  @baud_codes %{
+    600 => 0x02,
+    1200 => 0x04,
+    2400 => 0x08,
+    4800 => 0x10,
+    9600 => 0x20,
+    19200 => 0x40
+  }
+
+  @code_to_baud Map.new(@baud_codes, fn {baud, code} -> {code, baud} end)
+
+  @doc "Converts a standard DL/T 645-2007 baud rate (600..19200) to its feature byte `Z`."
+  @spec baud_code(pos_integer()) :: {:ok, byte()} | {:error, :invalid_baud}
+  def baud_code(baud) when is_map_key(@baud_codes, baud), do: {:ok, @baud_codes[baud]}
+  def baud_code(_), do: {:error, :invalid_baud}
+
+  @doc "Decodes a DL/T 645-2007 baud rate feature byte `Z` to bps."
+  @spec decode_baud_code(byte()) :: {:ok, pos_integer()} | {:error, :invalid_baud_code}
+  def decode_baud_code(code) when is_map_key(@code_to_baud, code), do: {:ok, @code_to_baud[code]}
+  def decode_baud_code(_), do: {:error, :invalid_baud_code}
+
   @doc """
   Packs a freeze command frame (0x16).
   """
@@ -185,14 +227,155 @@ defmodule ExDlt645.Codec do
   end
 
   @doc """
-  Packs a normal response frame for read data (0x91).
+  Packs a modify communication baud rate request frame (0x17).
+  `baud_or_z` may be a standard baud rate (`600`, `1200`, `2400`, `4800`, `9600`, `19200`)
+  or a raw 1-byte feature code `Z` (`0x02`, `0x04`, `0x08`, `0x10`, `0x20`, `0x40`).
+  """
+  @spec pack_modify_baud_request(String.t(), pos_integer(), keyword()) :: binary()
+  def pack_modify_baud_request(address, baud_or_z, opts \\ []) do
+    z =
+      case baud_code(baud_or_z) do
+        {:ok, code} -> code
+        {:error, _} when is_integer(baud_or_z) and baud_or_z in 0..255 -> baud_or_z
+        _ -> raise ArgumentError, "invalid baud rate or feature byte: #{inspect(baud_or_z)}"
+      end
+
+    pack_frame(address, @ctrl_modify_baud, <<z::8>>, opts)
+  end
+
+  @doc """
+  Packs a modify password request frame (0x18).
+  """
+  @spec pack_modify_password_request(
+          String.t(),
+          non_neg_integer() | binary() | String.t(),
+          binary(),
+          binary(),
+          keyword()
+        ) :: binary()
+  def pack_modify_password_request(address, di, old_password, new_password, opts \\ [])
+      when byte_size(old_password) == 4 and byte_size(new_password) == 4 do
+    di_wire = DataId.to_wire_bytes(di)
+
+    payload =
+      <<di_wire::bytes-size(4), old_password::bytes-size(4), new_password::bytes-size(4)>>
+
+    pack_frame(address, @ctrl_modify_pwd, payload, opts)
+  end
+
+  @doc """
+  Packs a clear maximum demand request frame (0x19).
+  """
+  @spec pack_clear_demand_request(String.t(), binary(), binary(), keyword()) :: binary()
+  def pack_clear_demand_request(
+        address,
+        password \\ <<0, 0, 0, 0>>,
+        operator_code \\ <<0, 0, 0, 0>>,
+        opts \\ []
+      )
+      when byte_size(password) == 4 and byte_size(operator_code) == 4 do
+    pack_frame(
+      address,
+      @ctrl_clear_demand,
+      <<password::bytes-size(4), operator_code::bytes-size(4)>>,
+      opts
+    )
+  end
+
+  @doc """
+  Packs a clear meter request frame (0x1A).
+  """
+  @spec pack_clear_meter_request(String.t(), binary(), binary(), keyword()) :: binary()
+  def pack_clear_meter_request(
+        address,
+        password \\ <<0, 0, 0, 0>>,
+        operator_code \\ <<0, 0, 0, 0>>,
+        opts \\ []
+      )
+      when byte_size(password) == 4 and byte_size(operator_code) == 4 do
+    pack_frame(
+      address,
+      @ctrl_clear_meter,
+      <<password::bytes-size(4), operator_code::bytes-size(4)>>,
+      opts
+    )
+  end
+
+  @doc """
+  Packs a clear event request frame (0x1B).
+  `event_di` defaults to `0xFFFFFFFF` (clear all events).
+  """
+  @spec pack_clear_event_request(
+          String.t(),
+          binary(),
+          binary(),
+          non_neg_integer() | binary() | String.t(),
+          keyword()
+        ) :: binary()
+  def pack_clear_event_request(
+        address,
+        password \\ <<0, 0, 0, 0>>,
+        operator_code \\ <<0, 0, 0, 0>>,
+        event_di \\ 0xFFFFFFFF,
+        opts \\ []
+      )
+      when byte_size(password) == 4 and byte_size(operator_code) == 4 do
+    di_wire = DataId.to_wire_bytes(event_di)
+
+    payload =
+      <<password::bytes-size(4), operator_code::bytes-size(4), di_wire::bytes-size(4)>>
+
+    pack_frame(address, @ctrl_clear_event, payload, opts)
+  end
+
+  @doc """
+  Packs a control command frame (0x1C: trip/close relay, alarm, power-keep).
+  """
+  @spec pack_control_request(String.t(), binary(), binary(), binary(), keyword()) :: binary()
+  def pack_control_request(
+        address,
+        control_data,
+        password \\ <<0, 0, 0, 0>>,
+        operator_code \\ <<0, 0, 0, 0>>,
+        opts \\ []
+      )
+      when is_binary(control_data) and byte_size(password) == 4 and byte_size(operator_code) == 4 do
+    payload =
+      <<password::bytes-size(4), operator_code::bytes-size(4), control_data::binary>>
+
+    pack_frame(address, @ctrl_control, payload, opts)
+  end
+
+  @doc """
+  Packs a normal response frame for read data (0x91, or 0xB1 when `has_next: true`).
   """
   @spec pack_read_response(String.t(), non_neg_integer() | binary(), binary(), keyword()) ::
           binary()
   def pack_read_response(address, di, value_bytes, opts \\ []) do
     di_wire = DataId.to_wire_bytes(di)
     payload = di_wire <> value_bytes
-    ctrl = 0x80 ||| @ctrl_read_data
+    next_flag = if Keyword.get(opts, :has_next, false), do: 0x20, else: 0x00
+    ctrl = 0x80 ||| next_flag ||| @ctrl_read_data
+    pack_frame(address, ctrl, payload, opts)
+  end
+
+  @doc """
+  Packs a normal response frame for read subsequent data (0x92, or 0xB2 when `has_next: true`).
+  The trailing 1-byte `seq` is appended after `value_bytes` per DL/T 645-2007.
+  """
+  @spec pack_read_after_response(
+          String.t(),
+          non_neg_integer() | binary(),
+          binary(),
+          byte(),
+          keyword()
+        ) :: binary()
+  def pack_read_after_response(address, di, value_bytes, seq, opts \\ [])
+      when is_integer(seq) and seq in 0..255 do
+    di_wire = DataId.to_wire_bytes(di)
+    payload = <<di_wire::bytes-size(4), value_bytes::binary, seq::8>>
+    next_flag = if Keyword.get(opts, :has_next, false), do: 0x20, else: 0x00
+    ctrl = 0x80 ||| next_flag ||| @ctrl_read_after
     pack_frame(address, ctrl, payload, opts)
   end
 
@@ -227,6 +410,10 @@ defmodule ExDlt645.Codec do
     addr_bcd = BCD.encode_address(address)
     encoded_payload = add_33(payload)
     len = byte_size(encoded_payload)
+
+    if len > 255 do
+      raise ArgumentError, "DL/T 645 payload length #{len} exceeds maximum 255 bytes"
+    end
 
     body = <<0x68, addr_bcd::bytes-size(6), 0x68, ctrl, len, encoded_payload::binary>>
     cs = checksum(body)
@@ -316,16 +503,31 @@ defmodule ExDlt645.Codec do
 
   defp read_decode_observation(%Frame{di: nil}), do: {:error, :none, :missing_di}
 
+  defp read_decode_observation(%Frame{has_next: true} = frame),
+    do: {:ok, value_kind(frame.data_parsed), nil}
+
+  defp read_decode_observation(%Frame{func: @ctrl_read_after} = frame),
+    do: {:ok, value_kind(frame.data_parsed), nil}
+
   defp read_decode_observation(frame) do
     kind = value_kind(frame.data_parsed)
+    size = byte_size(frame.data)
 
     case DataId.lookup(frame.di) do
       {:error, :unknown_di} ->
         {:unknown_di, kind, nil}
 
+      {:ok, %{format: :block, params: %{item_length: item_len, count: :variable}}}
+      when size < item_len or rem(size, item_len) != 0 ->
+        {:error, kind, :invalid_block_length}
+
       {:ok, %{length: length, format: format}}
-      when length > 0 and byte_size(frame.data) < length and format not in [:ascii, :hex] ->
+      when length > 0 and size < length and format not in [:ascii, :hex, :raw] ->
         {:error, kind, :short_value}
+
+      {:ok, %{length: length, format: format}}
+      when length > 0 and size > length and format not in [:ascii, :hex, :raw] ->
+        {:error, kind, :long_value}
 
       {:ok, _} ->
         {:ok, kind, nil}
@@ -350,88 +552,301 @@ defmodule ExDlt645.Codec do
       is_error ->
         error_code = if byte_size(raw_data) >= 1, do: :binary.first(raw_data), else: 0
 
-        frame = %Frame{
-          address: address,
-          ctrl: ctrl,
-          func: func,
-          dir: dir,
-          is_error: true,
-          has_next: has_next,
-          raw_data: raw_data,
-          error_code: error_code,
-          preamble_count: preamble_count
-        }
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: true,
+           has_next: has_next,
+           raw_data: raw_data,
+           error_code: error_code,
+           preamble_count: preamble_count
+         }}
 
-        {:ok, frame}
+      func == @ctrl_read_data and dir == :master_to_slave and byte_size(raw_data) >= 4 ->
+        <<di_wire::bytes-size(4), extra::binary>> = raw_data
+        di = DataId.from_wire_bytes(di_wire)
 
-      func in [@ctrl_read_data, @ctrl_read_after] and byte_size(raw_data) >= 4 ->
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           di: di,
+           data: extra,
+           data_parsed: nil,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
+
+      func == @ctrl_read_data and dir == :slave_to_master and byte_size(raw_data) >= 4 ->
         <<di_wire::bytes-size(4), value_bytes::binary>> = raw_data
         di = DataId.from_wire_bytes(di_wire)
 
-        case DataId.decode_value(di, value_bytes) do
-          {:ok, parsed_val} ->
-            frame = %Frame{
-              address: address,
-              ctrl: ctrl,
-              func: func,
-              dir: dir,
-              is_error: false,
-              has_next: has_next,
-              di: di,
-              data: value_bytes,
-              data_parsed: parsed_val,
-              raw_data: raw_data,
-              preamble_count: preamble_count
-            }
+        with {:ok, parsed_val} <- decode_read_payload(di, value_bytes, has_next) do
+          {:ok,
+           %Frame{
+             address: address,
+             ctrl: ctrl,
+             func: func,
+             dir: dir,
+             is_error: false,
+             has_next: has_next,
+             di: di,
+             data: value_bytes,
+             data_parsed: parsed_val,
+             raw_data: raw_data,
+             preamble_count: preamble_count
+           }}
+        end
 
-            {:ok, frame}
+      func == @ctrl_read_after and dir == :master_to_slave and byte_size(raw_data) == 5 ->
+        <<di_wire::bytes-size(4), seq::8>> = raw_data
+        di = DataId.from_wire_bytes(di_wire)
 
-          {:error, reason} ->
-            {:error, reason}
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           di: di,
+           seq: seq,
+           data: <<>>,
+           data_parsed: nil,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
+
+      func == @ctrl_read_after and dir == :slave_to_master and byte_size(raw_data) >= 5 ->
+        <<di_wire::bytes-size(4), body::binary>> = raw_data
+        di = DataId.from_wire_bytes(di_wire)
+        val_len = byte_size(body) - 1
+        <<value_bytes::bytes-size(^val_len), seq::8>> = body
+
+        with {:ok, parsed_val} <- decode_read_payload(di, value_bytes, true) do
+          {:ok,
+           %Frame{
+             address: address,
+             ctrl: ctrl,
+             func: func,
+             dir: dir,
+             is_error: false,
+             has_next: has_next,
+             di: di,
+             seq: seq,
+             data: value_bytes,
+             data_parsed: parsed_val,
+             raw_data: raw_data,
+             preamble_count: preamble_count
+           }}
         end
 
       func == @ctrl_read_addr and dir == :slave_to_master and byte_size(raw_data) == 6 ->
         reported_address = BCD.decode_address(raw_data)
 
-        frame = %Frame{
-          address: address,
-          ctrl: ctrl,
-          func: func,
-          dir: dir,
-          is_error: false,
-          has_next: has_next,
-          data: raw_data,
-          data_parsed: reported_address,
-          raw_data: raw_data,
-          preamble_count: preamble_count
-        }
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           data: raw_data,
+           data_parsed: reported_address,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
 
-        {:ok, frame}
+      func == @ctrl_write_data and dir == :master_to_slave and byte_size(raw_data) >= 12 ->
+        <<di_wire::bytes-size(4), _pwd::bytes-size(4), _op::bytes-size(4), value_bytes::binary>> =
+          raw_data
+
+        di = DataId.from_wire_bytes(di_wire)
+
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           di: di,
+           data: value_bytes,
+           data_parsed: value_bytes,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
+
+      func == @ctrl_write_addr and dir == :master_to_slave and byte_size(raw_data) == 6 ->
+        new_address = BCD.decode_address(raw_data)
+
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           data: raw_data,
+           data_parsed: new_address,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
+
+      func == @ctrl_sync_time and dir == :master_to_slave and byte_size(raw_data) == 6 ->
+        parsed_dt =
+          case BCD.decode_datetime(raw_data) do
+            {:ok, dt} -> dt
+            {:error, _} -> raw_data
+          end
+
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           data: raw_data,
+           data_parsed: parsed_dt,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
+
+      func == @ctrl_modify_baud and byte_size(raw_data) == 1 ->
+        <<z>> = raw_data
+
+        parsed_baud =
+          case decode_baud_code(z) do
+            {:ok, baud} -> baud
+            {:error, _} -> z
+          end
+
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           data: raw_data,
+           data_parsed: parsed_baud,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
+
+      func == @ctrl_modify_pwd and dir == :master_to_slave and byte_size(raw_data) == 12 ->
+        <<di_wire::bytes-size(4), _old_pwd::bytes-size(4), new_pwd::bytes-size(4)>> = raw_data
+        di = DataId.from_wire_bytes(di_wire)
+
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           di: di,
+           data: new_pwd,
+           data_parsed: new_pwd,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
+
+      func == @ctrl_clear_event and dir == :master_to_slave and byte_size(raw_data) == 12 ->
+        <<_pwd::bytes-size(4), _op::bytes-size(4), di_wire::bytes-size(4)>> = raw_data
+        di = DataId.from_wire_bytes(di_wire)
+
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           di: di,
+           data: raw_data,
+           data_parsed: di,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
 
       true ->
-        frame = %Frame{
-          address: address,
-          ctrl: ctrl,
-          func: func,
-          dir: dir,
-          is_error: false,
-          has_next: has_next,
-          data: raw_data,
-          data_parsed: raw_data,
-          raw_data: raw_data,
-          preamble_count: preamble_count
-        }
+        {:ok,
+         %Frame{
+           address: address,
+           ctrl: ctrl,
+           func: func,
+           dir: dir,
+           is_error: false,
+           has_next: has_next,
+           data: raw_data,
+           data_parsed: raw_data,
+           raw_data: raw_data,
+           preamble_count: preamble_count
+         }}
+    end
+  end
 
-        {:ok, frame}
+  defp decode_read_payload(di, value_bytes, false) do
+    DataId.decode_value(di, value_bytes)
+  end
+
+  # In multi-frame responses (`has_next: true` or `0x12`), individual chunks may be
+  # partial fragments that only decode cleanly after reassembly.
+  defp decode_read_payload(di, value_bytes, true) do
+    case DataId.decode_value(di, value_bytes) do
+      {:ok, parsed} -> {:ok, parsed}
+      {:error, _} -> {:ok, value_bytes}
     end
   end
 
   defp split_preambles(<<0xFE, rest::binary>>, count), do: split_preambles(rest, count + 1)
   defp split_preambles(binary, count), do: {count, binary}
 
-  @doc "Translates a 1-byte error code to a readable reason."
-  @spec error_reason(byte()) :: atom() | {:unknown_error, byte()}
-  def error_reason(code) do
-    Map.get(@error_flags, code, {:unknown_error, code})
+  @doc """
+  Decodes a DL/T 645-2007 1-byte exception error bitmask (ERR) into a list of all active error flags.
+
+  ## Examples
+
+      iex> ExDlt645.Codec.error_reasons(0x02)
+      [:no_requested_data]
+
+      iex> ExDlt645.Codec.error_reasons(0x06)
+      [:no_requested_data, :password_error]
+  """
+  @spec error_reasons(byte()) :: [atom()]
+  def error_reasons(code) when is_integer(code) and code in 0..255 do
+    for {mask, reason} <- @error_bits, (code &&& mask) != 0, do: reason
+  end
+
+  @doc """
+  Translates a DL/T 645-2007 1-byte exception error code (ERR) to a readable reason.
+
+  Returns a single atom when one standard bit is set, a list of atoms when multiple
+  bits are set simultaneously, or `{:unknown_error, code}` otherwise.
+  """
+  @spec error_reason(byte()) :: atom() | [atom()] | {:unknown_error, byte()}
+  def error_reason(code) when is_integer(code) and code in 0..255 do
+    case error_reasons(code) do
+      [single] when (code &&& 0x80) == 0 -> single
+      [_ | _] = multiple when (code &&& 0x80) == 0 -> multiple
+      _ -> {:unknown_error, code}
+    end
   end
 end

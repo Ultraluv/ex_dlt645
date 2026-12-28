@@ -74,17 +74,78 @@ defmodule ExDlt645.CodecTest do
       assert resp_frame.data_parsed == "123456789012"
     end
 
-    test "packs and parses error response" do
+    test "packs and parses error response and bitmask error codes (DL/T 645-2007 Table 2)" do
       addr = "123456789012"
-      packet = Codec.pack_error_response(addr, 0x11, 0x20, preamble_count: 0)
+      packet = Codec.pack_error_response(addr, 0x11, 0x02, preamble_count: 0)
       {:ok, %Frame{} = frame} = Codec.parse_frame(packet)
 
       assert frame.address == addr
       assert frame.func == 0x11
       assert frame.dir == :slave_to_master
       assert frame.is_error == true
-      assert frame.error_code == 0x20
-      assert Codec.error_reason(frame.error_code) == :data_not_exist
+      assert frame.error_code == 0x02
+      assert Codec.error_reason(0x02) == :no_requested_data
+      assert Codec.error_reasons(0x02) == [:no_requested_data]
+
+      # Multi-bit ERR bitmask (0x02 | 0x04 = 0x06)
+      assert Codec.error_reasons(0x06) == [:no_requested_data, :password_error]
+      assert Codec.error_reason(0x06) == [:no_requested_data, :password_error]
+      assert Codec.error_reason(0x20) == :day_period_overflow
+      assert Codec.error_reason(0x40) == :tariff_overflow
+      assert Codec.error_reason(0x00) == {:unknown_error, 0x00}
+    end
+
+    test "packs and parses 0x12 read-after request and response with SEQ" do
+      addr = "123456789012"
+      di = 0x0001FF00
+
+      req = Codec.pack_read_after_request(addr, di, 2, preamble_count: 0)
+      assert {:ok, %Frame{} = req_frame} = Codec.parse_frame(req)
+      assert req_frame.func == 0x12
+      assert req_frame.dir == :master_to_slave
+      assert req_frame.di == di
+      assert req_frame.seq == 2
+      assert req_frame.data_parsed == nil
+
+      chunk = <<0x56, 0x34, 0x12, 0x00>>
+      resp = Codec.pack_read_after_response(addr, di, chunk, 2, has_next: true, preamble_count: 0)
+      assert {:ok, %Frame{} = resp_frame} = Codec.parse_frame(resp)
+      assert resp_frame.func == 0x12
+      assert resp_frame.dir == :slave_to_master
+      assert resp_frame.has_next == true
+      assert resp_frame.di == di
+      assert resp_frame.seq == 2
+      assert resp_frame.data == chunk
+      assert resp_frame.data_parsed == [1234.56]
+    end
+
+    test "populates di and data_parsed on 0x11, 0x14, 0x15, and 0x08 master requests" do
+      addr = "123456789012"
+
+      {:ok, read_req} = Codec.parse_frame(Codec.pack_read_request(addr, 0x02010100))
+      assert read_req.di == 0x02010100
+      assert read_req.data_parsed == nil
+
+      {:ok, write_req} =
+        Codec.parse_frame(Codec.pack_write_request(addr, 0x02010100, <<0x00, 0x22>>))
+
+      assert write_req.di == 0x02010100
+      assert write_req.data == <<0x00, 0x22>>
+
+      {:ok, waddr_req} =
+        Codec.parse_frame(Codec.pack_write_address_request(addr, "000000000099"))
+
+      assert waddr_req.data_parsed == "000000000099"
+
+      dt = ~N[2026-12-28 10:30:45]
+      {:ok, sync_req} = Codec.parse_frame(Codec.pack_sync_time_request(dt))
+      assert sync_req.data_parsed == dt
+    end
+
+    test "rejects payload exceeding 255 bytes in pack_frame" do
+      assert_raise ArgumentError, ~r/exceeds maximum 255 bytes/, fn ->
+        Codec.pack_frame("123456789012", 0x11, :binary.copy(<<0>>, 256))
+      end
     end
 
     test "detects checksum mismatch" do

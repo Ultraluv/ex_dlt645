@@ -11,7 +11,7 @@ defmodule ExDlt645.TcpServer do
 
   use GenServer
 
-  alias ExDlt645.{BCD, Codec, DataId, Frame, Framer, Slave, Telemetry}
+  alias ExDlt645.{Codec, DataId, Frame, Framer, Slave, Telemetry}
 
   defstruct address: "000000000001",
             ip: {127, 0, 0, 1},
@@ -21,8 +21,11 @@ defmodule ExDlt645.TcpServer do
             status: :closed,
             max_clients: 16,
             idle_timeout_ms: :infinity,
+            rx_framing_timeout: 500,
             clients: %{},
+            callback_monitors: %{},
             preamble_count: 4,
+            max_frame_data_bytes: 196,
             allow_write_address: true,
             write_mode: :memory,
             write_callback: nil,
@@ -41,14 +44,16 @@ defmodule ExDlt645.TcpServer do
   Starts a DL/T 645 TCP Server GenServer.
 
   ## Parameters
-  - `:host` / `:ip` - Bind IPv4 address tuple or string (default `{127, 0, 0, 1}`).
+  - `:host` / `:ip` - Bind IPv4/IPv6 address tuple or string, including `"localhost"` (default `{127, 0, 0, 1}`).
   - `:port` - TCP port to listen on (`0` for ephemeral port, default `0`).
   - `:backlog` - TCP listen backlog (default `16`).
   - `:max_clients` - Maximum concurrent TCP clients (default `16`).
   - `:idle_timeout_ms` - Per-client idle disconnect timeout in ms or `:infinity` (default `:infinity`).
+  - `:rx_framing_timeout` - Per-client framer resync timeout in ms (default `500`).
   - `:address` - 12-digit meter address string (default `"000000000001"`).
   - `:data` - Map of initial data items `%{di => value}`.
   - `:preamble_count` - Number of `0xFE` preamble bytes on response frames (`0..4`, default `4`).
+  - `:max_frame_data_bytes` - Maximum payload bytes per `0x11`/`0x12` response frame before auto-chunking (`1..196`, default `196`).
   - `:allow_write_address` - Whether `0x15` write-address requests are allowed (default `true`).
   - `:write_mode` - Handling mode for `0x14` write-data requests: `:memory` (default), `:read_only`,
     or `:callback`.
@@ -122,15 +127,20 @@ defmodule ExDlt645.TcpServer do
     backlog = normalize_positive_int(Keyword.get(params, :backlog, 16), :backlog)
     max_clients = normalize_positive_int(Keyword.get(params, :max_clients, 16), :max_clients)
     idle_timeout_ms = normalize_idle_timeout(Keyword.get(params, :idle_timeout_ms, :infinity))
+    rx_framing_timeout = normalize_framing_timeout(Keyword.get(params, :rx_framing_timeout, 500))
 
-    listen_opts = [
-      :binary,
-      {:packet, :raw},
-      {:active, false},
-      {:reuseaddr, true},
-      {:ip, ip},
-      {:backlog, backlog}
-    ]
+    inet_family = if tuple_size(ip) == 8, do: [:inet6], else: []
+
+    listen_opts =
+      inet_family ++
+        [
+          :binary,
+          {:packet, :raw},
+          {:active, false},
+          {:reuseaddr, true},
+          {:ip, ip},
+          {:backlog, backlog}
+        ]
 
     started = System.monotonic_time()
 
@@ -149,8 +159,11 @@ defmodule ExDlt645.TcpServer do
           status: :open,
           max_clients: max_clients,
           idle_timeout_ms: idle_timeout_ms,
+          rx_framing_timeout: rx_framing_timeout,
           clients: %{},
+          callback_monitors: %{},
           preamble_count: common.preamble_count,
+          max_frame_data_bytes: common.max_frame_data_bytes,
           allow_write_address: common.allow_write_address,
           write_mode: common.write_mode,
           write_callback: common.write_callback,
@@ -236,7 +249,14 @@ defmodule ExDlt645.TcpServer do
       case :inet.setopts(socket, active: :once) do
         :ok ->
           timer_ref = schedule_idle_timeout(socket, state.idle_timeout_ms)
-          clients = Map.put(state.clients, socket, %{framer: framer, timer_ref: timer_ref})
+
+          clients =
+            Map.put(state.clients, socket, %{
+              framer: framer,
+              timer_ref: timer_ref,
+              framing_timer: nil
+            })
+
           link_event(metadata, :client_connected, :ok, started)
           {:noreply, %{state | clients: clients}}
 
@@ -255,13 +275,23 @@ defmodule ExDlt645.TcpServer do
 
       {:ok, client} ->
         cancel_timer(client.timer_ref)
+        cancel_timer(client.framing_timer)
         {_status, frames, new_framer} = Framer.remove_framing(data, client.framer)
         next_state = process_frames(frames, socket, state)
 
         case :inet.setopts(socket, active: :once) do
           :ok ->
             timer_ref = schedule_idle_timeout(socket, next_state.idle_timeout_ms)
-            updated_client = %{client | framer: new_framer, timer_ref: timer_ref}
+
+            framing_timer =
+              maybe_schedule_framing_timer(socket, next_state.rx_framing_timeout, new_framer)
+
+            updated_client = %{
+              client
+              | framer: new_framer,
+                timer_ref: timer_ref,
+                framing_timer: framing_timer
+            }
 
             {:noreply,
              %{next_state | clients: Map.put(next_state.clients, socket, updated_client)}}
@@ -269,6 +299,33 @@ defmodule ExDlt645.TcpServer do
           {:error, reason} ->
             {:noreply, drop_client(next_state, socket, :io_error, {:error, reason})}
         end
+    end
+  end
+
+  def handle_info({:client_framing_timeout, socket}, state) do
+    case Map.fetch(state.clients, socket) do
+      {:ok, client} ->
+        {:ok, terms, new_framer} = Framer.frame_timeout(client.framer)
+        frames = Enum.filter(terms, &is_binary/1)
+        next_state = process_frames(frames, socket, state)
+
+        updated_clients =
+          case Map.fetch(next_state.clients, socket) do
+            {:ok, current} ->
+              Map.put(next_state.clients, socket, %{
+                current
+                | framer: new_framer,
+                  framing_timer: nil
+              })
+
+            :error ->
+              next_state.clients
+          end
+
+        {:noreply, %{next_state | clients: updated_clients}}
+
+      :error ->
+        {:noreply, state}
     end
   end
 
@@ -284,10 +341,23 @@ defmodule ExDlt645.TcpServer do
     {:noreply, drop_client(state, socket, :idle_timeout, {:error, :idle_timeout})}
   end
 
-  def handle_info({:write_callback_done, socket, frame, req, started, cb_result}, state) do
+  def handle_info({:write_callback_done, pid, socket, frame, req, started, cb_result}, state) do
+    {ref, remaining_monitors} = Map.pop(state.callback_monitors, pid)
+    if is_reference(ref), do: Process.demonitor(ref, [:flush])
+    state = %{state | callback_monitors: remaining_monitors}
     {next, outcome, error_code, response} = Slave.finish_write_callback(state, req, cb_result)
     next = send_and_report(next, socket, frame, outcome, error_code, response, started)
     {:noreply, next}
+  end
+
+  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+    case Map.get(state.callback_monitors, pid) do
+      ^ref ->
+        {:noreply, %{state | callback_monitors: Map.delete(state.callback_monitors, pid)}}
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   def handle_info(_other, state), do: {:noreply, state}
@@ -296,8 +366,14 @@ defmodule ExDlt645.TcpServer do
   def terminate(_reason, state) do
     started = System.monotonic_time()
 
+    Enum.each(state.callback_monitors, fn {pid, ref} ->
+      Process.demonitor(ref, [:flush])
+      Process.exit(pid, :kill)
+    end)
+
     Enum.each(state.clients, fn {socket, client} ->
       cancel_timer(client.timer_ref)
+      cancel_timer(client.framing_timer)
       :gen_tcp.close(socket)
     end)
 
@@ -338,8 +414,8 @@ defmodule ExDlt645.TcpServer do
   defp process_frames([], _socket, state), do: state
 
   defp process_frames([raw_bytes | rest], socket, state) when is_binary(raw_bytes) do
-    Telemetry.raw_frame(:rx, :tcp, raw_bytes, state.telemetry_context)
     metadata = link_metadata(state, socket)
+    Telemetry.raw_frame(:rx, :tcp, raw_bytes, metadata)
 
     next_state =
       case Codec.parse_frame(raw_bytes, metadata) do
@@ -360,27 +436,31 @@ defmodule ExDlt645.TcpServer do
   defp handle_incoming_frame(%Frame{dir: :slave_to_master}, _socket, state), do: state
 
   defp handle_incoming_frame(%Frame{} = frame, socket, state) do
-    if BCD.address_match?(state.address, frame.address) do
+    if Slave.accepts_frame?(state.address, frame) do
       started = System.monotonic_time()
 
       case Slave.prepare_async_write_callback(frame, state) do
         {:async, cb, req} ->
           server_pid = self()
 
-          spawn(fn ->
-            cb_result =
-              try do
-                cb.(req)
-              rescue
-                _ -> :callback_exception
-              catch
-                _, _ -> :callback_exception
-              end
+          {worker_pid, monitor_ref} =
+            spawn_monitor(fn ->
+              cb_result =
+                try do
+                  cb.(req)
+                rescue
+                  _ -> :callback_exception
+                catch
+                  _, _ -> :callback_exception
+                end
 
-            send(server_pid, {:write_callback_done, socket, frame, req, started, cb_result})
-          end)
+              send(
+                server_pid,
+                {:write_callback_done, self(), socket, frame, req, started, cb_result}
+              )
+            end)
 
-          state
+          %{state | callback_monitors: Map.put(state.callback_monitors, worker_pid, monitor_ref)}
 
         {:sync, {next, outcome, error_code, response}} ->
           send_and_report(next, socket, frame, outcome, error_code, response, started)
@@ -408,7 +488,7 @@ defmodule ExDlt645.TcpServer do
           {:not_required, nil}
 
         :ok ->
-          Telemetry.raw_frame(:tx, :tcp, response, next.telemetry_context)
+          Telemetry.raw_frame(:tx, :tcp, response, link_metadata(next, socket))
           {:ok, nil}
 
         {:error, reason} ->
@@ -441,11 +521,19 @@ defmodule ExDlt645.TcpServer do
       {client, remaining_clients} ->
         started = System.monotonic_time()
         cancel_timer(client.timer_ref)
+        cancel_timer(client.framing_timer)
         :gen_tcp.close(socket)
         link_event(link_metadata(state, socket), trigger, result, started)
         %{state | clients: remaining_clients}
     end
   end
+
+  defp maybe_schedule_framing_timer(socket, timeout, %{buffer: buffer})
+       when is_integer(timeout) and timeout > 0 and is_binary(buffer) and byte_size(buffer) > 0 do
+    Process.send_after(self(), {:client_framing_timeout, socket}, timeout)
+  end
+
+  defp maybe_schedule_framing_timer(_socket, _timeout, _framer), do: nil
 
   defp schedule_idle_timeout(_socket, :infinity), do: nil
 
@@ -487,16 +575,32 @@ defmodule ExDlt645.TcpServer do
        when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255,
        do: ip
 
+  defp normalize_ip({a, b, c, d, e, f, g, h} = ip)
+       when a in 0..0xFFFF and b in 0..0xFFFF and c in 0..0xFFFF and d in 0..0xFFFF and
+              e in 0..0xFFFF and f in 0..0xFFFF and g in 0..0xFFFF and h in 0..0xFFFF,
+       do: ip
+
+  defp normalize_ip("localhost"), do: {127, 0, 0, 1}
+
   defp normalize_ip(host) when is_binary(host) do
-    case :inet.parse_ipv4_address(String.to_charlist(host)) do
+    case :inet.parse_address(String.to_charlist(host)) do
       {:ok, ip} -> ip
-      {:error, _} -> raise ArgumentError, "invalid IPv4 host address: #{inspect(host)}"
+      {:error, _} -> raise ArgumentError, "invalid IP address: #{inspect(host)}"
     end
   end
 
   defp normalize_ip(other) do
     raise ArgumentError,
-          "expected :ip/:host to be an IPv4 tuple or string, got: #{inspect(other)}"
+          "expected :ip/:host to be an IP tuple or string, got: #{inspect(other)}"
+  end
+
+  defp normalize_framing_timeout(:infinity), do: 0
+  defp normalize_framing_timeout(0), do: 0
+  defp normalize_framing_timeout(ms) when is_integer(ms) and ms > 0, do: ms
+
+  defp normalize_framing_timeout(other) do
+    raise ArgumentError,
+          "expected :rx_framing_timeout to be a non-negative integer or :infinity, got: #{inspect(other)}"
   end
 
   defp normalize_port(port) when is_integer(port) and port in 0..65_535, do: port

@@ -1,7 +1,7 @@
 defmodule ExDlt645.MixProject do
   use Mix.Project
 
-  @version "0.1.7"
+  @version "0.1.8"
   @source_url "https://github.com/Ultraluv/ex_dlt645"
 
   def project do
@@ -33,7 +33,7 @@ defmodule ExDlt645.MixProject do
   end
 
   defp description do
-    "A pure Elixir implementation of DL/T 645-2007 (and 1997) electricity meter communication protocol with hardware-free simulation bus, Circuits.UART framing, and master/slave roles."
+    "A pure Elixir implementation of DL/T 645-2007 electricity meter communication protocol with hardware-free simulation bus, Circuits.UART framing, TCP server, and master/slave roles."
   end
 
   defp package do

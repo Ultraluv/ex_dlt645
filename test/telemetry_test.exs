@@ -240,19 +240,20 @@ defmodule ExDlt645.TelemetryTest do
     master = start_supervised!({Master, [tty: tty, master_id: id]})
     unknown = 0xFE000000
 
-    assert {:error, {:meter_error, 0x20, _}} = Master.read_data(master, @address, unknown)
+    assert {:error, {:meter_error, 0x02, :no_requested_data}} =
+             Master.read_data(master, @address, unknown)
 
     assert_receive {[:ex_dlt645, :slave, :service], _,
                     %{
                       slave_pid: ^slave,
                       di: ^unknown,
                       result: :unknown_di,
-                      meter_error_code: 0x20,
+                      meter_error_code: 0x02,
                       write_result: :ok
                     }}
 
     assert_receive {[:ex_dlt645, :request, :stop], _,
-                    %{master_id: ^id, stage: :meter, reason: {:meter_error, 0x20, _}}}
+                    %{master_id: ^id, stage: :meter, reason: {:meter_error, 0x02, _}}}
 
     assert :ok = Master.sync_time(master, ~N[2026-12-02 00:00:00])
 

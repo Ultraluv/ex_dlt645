@@ -77,8 +77,13 @@ defmodule ExDlt645.Transport.Virtual do
     rx_framing_timeout = Keyword.get(opts, :rx_framing_timeout, 0)
     {framing_mod, framing_state} = init_framing(opts[:framing])
 
+    if state.bus && state.bus != bus do
+      VirtualBus.detach(state.bus, self())
+    end
+
     case VirtualBus.attach(bus, self()) do
       :ok ->
+        interrupt_waiting_reader(state, :closed)
         cancel_framing_timer(state)
 
         new_state = %__MODULE__{
@@ -104,7 +109,7 @@ defmodule ExDlt645.Transport.Virtual do
 
   def handle_call(:close, _from, %__MODULE__{} = state) do
     if state.bus, do: VirtualBus.detach(state.bus, self())
-    cancel_waiting_reader(state)
+    interrupt_waiting_reader(state, :closed)
     cancel_framing_timer(state)
 
     {:reply, :ok,
@@ -120,23 +125,31 @@ defmodule ExDlt645.Transport.Virtual do
     end
   end
 
-  def handle_call({:read, timeout}, from, state) do
+  def handle_call({:read, timeout}, {pid, _} = from, state) do
     cond do
       state.rx_buffer != <<>> ->
         data = state.rx_buffer
         {:reply, {:ok, data}, %{state | rx_buffer: <<>>}}
 
+      state.bus == nil ->
+        {:reply, {:error, :closed}, state}
+
+      state.waiting_reader != nil ->
+        {:reply, {:error, :busy}, state}
+
       timeout <= 0 ->
         {:reply, {:ok, ""}, state}
 
       true ->
-        ref = make_ref()
+        ref = Process.monitor(pid)
         timer = Process.send_after(self(), {:read_timeout, ref}, timeout)
         {:noreply, %{state | waiting_reader: {from, ref, timer}}}
     end
   end
 
   def handle_call({:flush, direction}, _from, %__MODULE__{} = state) do
+    cancel_framing_timer(state)
+
     new_framing_state =
       if state.framing && function_exported?(state.framing, :flush, 2) do
         state.framing.flush(direction, state.framing_state)
@@ -144,7 +157,8 @@ defmodule ExDlt645.Transport.Virtual do
         state.framing_state
       end
 
-    {:reply, :ok, %{state | rx_buffer: <<>>, framing_state: new_framing_state}}
+    {:reply, :ok,
+     %{state | rx_buffer: <<>>, framing_state: new_framing_state, framing_timer: nil}}
   end
 
   def handle_call({:configure, opts}, _from, %__MODULE__{} = state) do
@@ -168,8 +182,9 @@ defmodule ExDlt645.Transport.Virtual do
       new_buffer = state.rx_buffer <> data
 
       case state.waiting_reader do
-        {from, _ref, timer} ->
+        {from, ref, timer} ->
           Process.cancel_timer(timer)
+          Process.demonitor(ref, [:flush])
           GenServer.reply(from, {:ok, new_buffer})
           {:noreply, %{state | rx_buffer: <<>>, waiting_reader: nil}}
 
@@ -182,12 +197,21 @@ defmodule ExDlt645.Transport.Virtual do
   def handle_info({:read_timeout, ref}, state) do
     case state.waiting_reader do
       {from, ^ref, _timer} ->
+        Process.demonitor(ref, [:flush])
         GenServer.reply(from, {:ok, ""})
         {:noreply, %{state | waiting_reader: nil}}
 
       _ ->
         {:noreply, state}
     end
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, _pid, _reason},
+        %{waiting_reader: {_from, ref, timer}} = state
+      ) do
+    Process.cancel_timer(timer)
+    {:noreply, %{state | waiting_reader: nil}}
   end
 
   def handle_info(:rx_framing_timeout, %{framing: mod, framing_state: fstate} = state)
@@ -212,7 +236,7 @@ defmodule ExDlt645.Transport.Virtual do
   @impl true
   def terminate(_reason, state) do
     if state.bus, do: VirtualBus.detach(state.bus, self())
-    cancel_waiting_reader(state)
+    interrupt_waiting_reader(state, :closed)
     cancel_framing_timer(state)
     :ok
   end
@@ -293,9 +317,11 @@ defmodule ExDlt645.Transport.Virtual do
 
   defp send_to_owner(_owner, _tty, _term), do: :ok
 
-  defp cancel_waiting_reader(%{waiting_reader: {_from, _ref, timer}}) when is_reference(timer) do
-    Process.cancel_timer(timer)
+  defp interrupt_waiting_reader(%{waiting_reader: {from, ref, timer}}, reason) do
+    if is_reference(timer), do: Process.cancel_timer(timer)
+    if is_reference(ref), do: Process.demonitor(ref, [:flush])
+    GenServer.reply(from, {:error, reason})
   end
 
-  defp cancel_waiting_reader(_state), do: :ok
+  defp interrupt_waiting_reader(_state, _reason), do: :ok
 end

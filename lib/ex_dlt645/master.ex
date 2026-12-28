@@ -42,10 +42,11 @@ defmodule ExDlt645.Master do
   - `:tty` - Serial device path (e.g. `"/dev/ttyUSB0"`), virtual target (`"virtual"`), or TCP spec (`"tcp://192.168.1.100:10001"`).
   - `:frame_summary` - Emit TX and RX byte counts for diagnostics (default `false`).
   - `:master_id` - Logical link identifier used in telemetry (defaults to the master PID).
-  - `:active` - If `true`, asynchronous notifications are delivered to caller PID (default `false`).
+  - `:active` - If `true`, asynchronous notifications are delivered to `:d_pid` or the caller PID (default `false`).
+  - `:d_pid` - Optional target PID for active-mode notifications (defaults to the caller of `start_link/2`).
   - `:timeout` - Request timeout in milliseconds (default 5,000 ms).
   - `:transport` - Optional explicit Transport module (defaults to resolving based on `:tty`).
-  - `:uart_opts` - Options passed to UART or virtual transport (e.g. `[speed: 2400, parity: :even]`).
+  - `:uart_opts` - Options passed to UART or virtual transport (defaults to `data_bits: 8, parity: :even, stop_bits: 1`; e.g. `[speed: 2400, parity: :even]`).
   """
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
@@ -101,6 +102,112 @@ defmodule ExDlt645.Master do
   end
 
   @doc """
+  Reads a subsequent/follow-up data frame (`0x12`) identified by `di` and `seq` (`1..255`).
+  Returns `{:ok, parsed_value}` or `{:ok, %Frame{}}` if `raw: true`.
+  """
+  @spec read_after(
+          master_ref(),
+          String.t(),
+          non_neg_integer() | binary() | String.t(),
+          byte(),
+          keyword()
+        ) :: {:ok, term()} | {:error, term()}
+  def read_after(pid, address, di, seq, opts \\ []) when is_integer(seq) and seq in 0..255 do
+    packet = Codec.pack_read_after_request(address, di, seq, opts)
+    timeout = Keyword.get(opts, :timeout)
+
+    meta = %{
+      address: address,
+      di: di,
+      seq: seq,
+      func: 0x12,
+      match_read: true,
+      telemetry_context: request_telemetry_context(opts)
+    }
+
+    case dispatch(pid, :request, meta, packet, timeout) do
+      {:ok, %Frame{} = frame} ->
+        if Keyword.get(opts, :raw, false) do
+          {:ok, frame}
+        else
+          {:ok, apply_scaling(frame.data_parsed, di, opts)}
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc """
+  Reads a data item (`0x11`) and automatically fetches all follow-up frames (`0x12`)
+  whenever the meter responds with `has_next: true`.
+
+  Reassembles all raw payload fragments, decodes the full value via `ExDlt645.DataId.decode_value/2`,
+  and applies any `:multiplier`, `:ct`, or `:pt` scaling options.
+
+  Options:
+  - `:max_frames` - Maximum number of follow-up `0x12` frames to fetch (default `64`).
+  - `:raw` - When `true`, returns `{:ok, %Frame{}}` with reassembled `data` and `data_parsed`.
+  """
+  @spec read_all_data(
+          master_ref(),
+          String.t(),
+          non_neg_integer() | binary() | String.t(),
+          keyword()
+        ) :: {:ok, term()} | {:error, term()}
+  def read_all_data(pid, address, di, opts \\ []) do
+    max_frames = Keyword.get(opts, :max_frames, 64)
+    raw? = Keyword.get(opts, :raw, false)
+
+    case read_data(pid, address, di, Keyword.put(opts, :raw, true)) do
+      {:ok, %Frame{has_next: false} = frame} ->
+        if raw?, do: {:ok, frame}, else: {:ok, apply_scaling(frame.data_parsed, di, opts)}
+
+      {:ok, %Frame{has_next: true} = first_frame} ->
+        case fetch_follow_up_frames(pid, address, di, 1, max_frames, [first_frame.data], opts) do
+          {:ok, full_bytes} ->
+            with {:ok, decoded} <- DataId.decode_value(di, full_bytes) do
+              if raw? do
+                {:ok,
+                 %{
+                   first_frame
+                   | data: full_bytes,
+                     data_parsed: decoded,
+                     has_next: false
+                 }}
+              else
+                {:ok, apply_scaling(decoded, di, opts)}
+              end
+            end
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp fetch_follow_up_frames(_pid, _address, _di, seq, max_frames, _chunks, _opts)
+       when seq > max_frames do
+    {:error, :too_many_frames}
+  end
+
+  defp fetch_follow_up_frames(pid, address, di, seq, max_frames, chunks, opts) do
+    case read_after(pid, address, di, seq, Keyword.put(opts, :raw, true)) do
+      {:ok, %Frame{has_next: true, data: chunk}} ->
+        fetch_follow_up_frames(pid, address, di, seq + 1, max_frames, [chunk | chunks], opts)
+
+      {:ok, %Frame{has_next: false, data: chunk}} ->
+        {:ok, [chunk | chunks] |> Enum.reverse() |> IO.iodata_to_binary()}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
   Reads meter address using broadcast frame (0x13).
   Typically only one meter should be attached to the bus when invoking this.
   """
@@ -127,28 +234,47 @@ defmodule ExDlt645.Master do
 
   @doc """
   Writes data to meter `address`.
+
+  `data_payload` may be an already-encoded binary payload or an Elixir term
+  (number, list, map, `%Time{}`, etc.) which will be encoded via `ExDlt645.DataId.encode_value/2`.
   """
-  @spec write_data(master_ref(), String.t(), non_neg_integer() | binary(), binary(), keyword()) ::
-          :ok | {:ok, Frame.t()} | {:error, term()}
+  @spec write_data(
+          master_ref(),
+          String.t(),
+          non_neg_integer() | binary() | String.t(),
+          binary() | term(),
+          keyword()
+        ) :: :ok | {:ok, Frame.t()} | {:error, term()}
   def write_data(pid, address, di, data_payload, opts \\ []) do
-    pwd = Keyword.get(opts, :password, <<0, 0, 0, 0>>)
-    op = Keyword.get(opts, :operator_code, <<0, 0, 0, 0>>)
-    packet = Codec.pack_write_request(address, di, data_payload, pwd, op, opts)
-    timeout = Keyword.get(opts, :timeout)
+    encoded_result =
+      if is_binary(data_payload),
+        do: {:ok, data_payload},
+        else: DataId.encode_value(di, data_payload)
 
-    meta = %{
-      address: address,
-      di: di,
-      func: 0x14,
-      telemetry_context: request_telemetry_context(opts)
-    }
+    case encoded_result do
+      {:ok, payload_bytes} ->
+        pwd = Keyword.get(opts, :password, <<0, 0, 0, 0>>)
+        op = Keyword.get(opts, :operator_code, <<0, 0, 0, 0>>)
+        packet = Codec.pack_write_request(address, di, payload_bytes, pwd, op, opts)
+        timeout = Keyword.get(opts, :timeout)
 
-    case dispatch(pid, :request, meta, packet, timeout) do
-      {:ok, %Frame{} = frame} ->
-        if Keyword.get(opts, :raw, false), do: {:ok, frame}, else: :ok
+        meta = %{
+          address: address,
+          di: di,
+          func: 0x14,
+          telemetry_context: request_telemetry_context(opts)
+        }
 
-      other ->
-        other
+        case dispatch(pid, :request, meta, packet, timeout) do
+          {:ok, %Frame{} = frame} ->
+            if Keyword.get(opts, :raw, false), do: {:ok, frame}, else: :ok
+
+          other ->
+            other
+        end
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -195,7 +321,10 @@ defmodule ExDlt645.Master do
   end
 
   @doc """
-  Sends a freeze command (0x16) to meter `address`.
+  Sends a freeze command (`0x16`) to meter `address`.
+
+  When `address` is the broadcast address `"999999999999"`, dispatches as a
+  broadcast without waiting for a slave reply (per DL/T 645-2007).
   """
   @spec freeze(master_ref(), String.t(), binary(), keyword()) :: :ok | {:error, term()}
   def freeze(pid, address, freeze_time_bytes, opts \\ []) do
@@ -209,6 +338,165 @@ defmodule ExDlt645.Master do
       telemetry_context: request_telemetry_context(opts)
     }
 
+    if BCD.broadcast_address?(address) do
+      dispatch(pid, :broadcast, meta, packet, timeout)
+    else
+      case dispatch(pid, :request, meta, packet, timeout) do
+        {:ok, %Frame{}} -> :ok
+        other -> other
+      end
+    end
+  end
+
+  @doc """
+  Modifies the meter's communication baud rate (`0x17`).
+  Returns `{:ok, confirmed_baud}` (e.g. `{:ok, 9600}`) or `{:error, reason}`.
+  """
+  @spec modify_baud(master_ref(), String.t(), pos_integer(), keyword()) ::
+          {:ok, pos_integer()} | {:error, term()}
+  def modify_baud(pid, address, baud_or_z, opts \\ []) do
+    packet = Codec.pack_modify_baud_request(address, baud_or_z, opts)
+    timeout = Keyword.get(opts, :timeout)
+
+    meta = %{
+      address: address,
+      di: nil,
+      func: 0x17,
+      telemetry_context: request_telemetry_context(opts)
+    }
+
+    case dispatch(pid, :request, meta, packet, timeout) do
+      {:ok, %Frame{} = frame} ->
+        if Keyword.get(opts, :raw, false), do: {:ok, frame}, else: {:ok, frame.data_parsed}
+
+      other ->
+        other
+    end
+  end
+
+  @doc """
+  Modifies a meter password level (`0x18`, e.g. DI `0x04000C01..0x04000C0A`).
+  Returns `{:ok, new_password}` (4-byte binary) or `{:error, reason}`.
+  """
+  @spec modify_password(
+          master_ref(),
+          String.t(),
+          non_neg_integer() | binary() | String.t(),
+          binary(),
+          binary(),
+          keyword()
+        ) :: {:ok, binary()} | {:error, term()}
+  def modify_password(pid, address, di, old_password, new_password, opts \\ []) do
+    packet = Codec.pack_modify_password_request(address, di, old_password, new_password, opts)
+    timeout = Keyword.get(opts, :timeout)
+
+    meta = %{
+      address: address,
+      di: di,
+      func: 0x18,
+      telemetry_context: request_telemetry_context(opts)
+    }
+
+    case dispatch(pid, :request, meta, packet, timeout) do
+      {:ok, %Frame{} = frame} ->
+        if Keyword.get(opts, :raw, false), do: {:ok, frame}, else: {:ok, frame.data_parsed}
+
+      other ->
+        other
+    end
+  end
+
+  @doc """
+  Clears maximum demand records on meter `address` (`0x19`).
+  """
+  @spec clear_demand(master_ref(), String.t(), keyword()) :: :ok | {:error, term()}
+  def clear_demand(pid, address, opts \\ []) do
+    pwd = Keyword.get(opts, :password, <<0, 0, 0, 0>>)
+    op = Keyword.get(opts, :operator_code, <<0, 0, 0, 0>>)
+    packet = Codec.pack_clear_demand_request(address, pwd, op, opts)
+    timeout = Keyword.get(opts, :timeout)
+
+    meta = %{
+      address: address,
+      di: nil,
+      func: 0x19,
+      telemetry_context: request_telemetry_context(opts)
+    }
+
+    case dispatch(pid, :request, meta, packet, timeout) do
+      {:ok, %Frame{}} -> :ok
+      other -> other
+    end
+  end
+
+  @doc """
+  Clears meter energy/demand/event registers (`0x1A`).
+  """
+  @spec clear_meter(master_ref(), String.t(), keyword()) :: :ok | {:error, term()}
+  def clear_meter(pid, address, opts \\ []) do
+    pwd = Keyword.get(opts, :password, <<0, 0, 0, 0>>)
+    op = Keyword.get(opts, :operator_code, <<0, 0, 0, 0>>)
+    packet = Codec.pack_clear_meter_request(address, pwd, op, opts)
+    timeout = Keyword.get(opts, :timeout)
+
+    meta = %{
+      address: address,
+      di: nil,
+      func: 0x1A,
+      telemetry_context: request_telemetry_context(opts)
+    }
+
+    case dispatch(pid, :request, meta, packet, timeout) do
+      {:ok, %Frame{}} -> :ok
+      other -> other
+    end
+  end
+
+  @doc """
+  Clears event records (`0x1B`). Defaults to `event_di = 0xFFFFFFFF` (all events).
+  """
+  @spec clear_event(
+          master_ref(),
+          String.t(),
+          non_neg_integer() | binary() | String.t(),
+          keyword()
+        ) :: :ok | {:error, term()}
+  def clear_event(pid, address, event_di \\ 0xFFFFFFFF, opts \\ []) do
+    pwd = Keyword.get(opts, :password, <<0, 0, 0, 0>>)
+    op = Keyword.get(opts, :operator_code, <<0, 0, 0, 0>>)
+    packet = Codec.pack_clear_event_request(address, pwd, op, event_di, opts)
+    timeout = Keyword.get(opts, :timeout)
+
+    meta = %{
+      address: address,
+      di: event_di,
+      func: 0x1B,
+      telemetry_context: request_telemetry_context(opts)
+    }
+
+    case dispatch(pid, :request, meta, packet, timeout) do
+      {:ok, %Frame{}} -> :ok
+      other -> other
+    end
+  end
+
+  @doc """
+  Sends a relay/alarm control command (`0x1C`) to meter `address`.
+  """
+  @spec control(master_ref(), String.t(), binary(), keyword()) :: :ok | {:error, term()}
+  def control(pid, address, control_data, opts \\ []) do
+    pwd = Keyword.get(opts, :password, <<0, 0, 0, 0>>)
+    op = Keyword.get(opts, :operator_code, <<0, 0, 0, 0>>)
+    packet = Codec.pack_control_request(address, control_data, pwd, op, opts)
+    timeout = Keyword.get(opts, :timeout)
+
+    meta = %{
+      address: address,
+      di: nil,
+      func: 0x1C,
+      telemetry_context: request_telemetry_context(opts)
+    }
+
     case dispatch(pid, :request, meta, packet, timeout) do
       {:ok, %Frame{}} -> :ok
       other -> other
@@ -217,6 +505,9 @@ defmodule ExDlt645.Master do
 
   @doc """
   Sends a raw DL/T 645 packet.
+
+  Pass `ignore_echo: true` on half-duplex RS-485 buses with local echo to skip
+  `:master_to_slave` echoed frames while waiting for a slave reply.
   """
   @spec custom_request(master_ref(), binary(), keyword()) :: {:ok, Frame.t()} | {:error, term()}
   def custom_request(pid, raw_packet, opts \\ []) do
@@ -226,6 +517,7 @@ defmodule ExDlt645.Master do
       address: "custom",
       di: nil,
       func: nil,
+      ignore_echo: Keyword.get(opts, :ignore_echo, false),
       telemetry_context: request_telemetry_context(opts)
     }
 
@@ -243,12 +535,12 @@ defmodule ExDlt645.Master do
   # =========================================================================
 
   @impl true
-  def init({params, parent_pid}) do
+  def init({params, caller_pid}) do
     active = Keyword.get(params, :active, false)
     tty = Keyword.fetch!(params, :tty)
     timeout = Keyword.get(params, :timeout, 5_000)
     uart_opts = Keyword.get(params, :uart_opts, speed: 2400)
-    parent_pid = if active, do: parent_pid
+    parent_pid = if active, do: Keyword.get(params, :d_pid, caller_pid), else: nil
 
     transport = Transport.resolve_transport(params, tty)
     {:ok, uart_pid} = transport.start_link()
@@ -514,6 +806,9 @@ defmodule ExDlt645.Master do
     opts =
       state.uart_opts
       |> Keyword.put_new(:speed, 2400)
+      |> Keyword.put_new(:data_bits, 8)
+      |> Keyword.put_new(:parity, :even)
+      |> Keyword.put_new(:stop_bits, 1)
       |> Keyword.put_new(:active, false)
       |> Keyword.update(:framing, default_framing(state), fn
         Framer ->
@@ -587,9 +882,19 @@ defmodule ExDlt645.Master do
     deadline = System.monotonic_time(:millisecond) + timeout
     # A configured UART DL/T 645 framer already reports its own discards.
     metadata = if not uart_framing?(state), do: request.metadata
-    framer = %Framer{telemetry: metadata}
+    {:ok, framer} = Framer.init(framer_init_opts(state, metadata))
     skipped = %{direction: 0, address: 0, function: 0, di: 0, decode_error: 0}
     read_loop(state, framer, deadline, request, 0, skipped)
+  end
+
+  defp framer_init_opts(state, metadata) do
+    base =
+      case state.uart_opts[:framing] do
+        {Framer, args} when is_list(args) -> Keyword.take(args, [:max_preamble_bytes])
+        _ -> []
+      end
+
+    Keyword.put(base, :telemetry, metadata)
   end
 
   defp read_loop(state, framer, deadline, request, rx_bytes, skipped) do
@@ -689,6 +994,10 @@ defmodule ExDlt645.Master do
     end)
   end
 
+  defp mismatch(frame, %{func: nil, ignore_echo: true}) do
+    if frame.dir != :slave_to_master, do: :direction, else: nil
+  end
+
   defp mismatch(_frame, %{func: nil}), do: nil
 
   defp mismatch(frame, %{func: 0x13}) do
@@ -711,8 +1020,12 @@ defmodule ExDlt645.Master do
       frame.func != func ->
         :function
 
-      func == 0x11 and Map.get(meta, :match_read, false) and not frame.is_error and
+      func in [0x11, 0x12] and Map.get(meta, :match_read, false) and not frame.is_error and
           frame.di != DataId.to_integer(meta.di) ->
+        :di
+
+      func == 0x12 and Map.has_key?(meta, :seq) and not frame.is_error and
+          frame.seq != meta.seq ->
         :di
 
       true ->
@@ -735,65 +1048,72 @@ defmodule ExDlt645.Master do
   defp valid_slave_address?(addr) when is_binary(addr), do: byte_size(String.trim(addr)) > 0
   defp valid_slave_address?(_), do: false
 
-  defp apply_scaling(val, di, opts) when is_float(val) do
-    scaled =
-      cond do
-        multiplier = opts[:multiplier] ->
-          val * multiplier
-
-        (ct = opts[:ct]) && is_current_di?(di) ->
-          val * ct
-
-        (pt = opts[:pt]) && is_voltage_di?(di) ->
-          val * pt
-
-        opts[:ct] || opts[:pt] ->
-          ratio = (opts[:ct] || 1) * (opts[:pt] || 1)
-          val * ratio
-
-        true ->
-          val
-      end
-
-    Float.round(scaled, 4)
-  end
-
-  defp apply_scaling(val, di, opts) when is_integer(val) do
-    cond do
-      multiplier = opts[:multiplier] ->
-        val * multiplier
-
-      (ct = opts[:ct]) && is_current_di?(di) ->
-        val * ct
-
-      (pt = opts[:pt]) && is_voltage_di?(di) ->
-        val * pt
-
-      opts[:ct] || opts[:pt] ->
-        ratio = (opts[:ct] || 1) * (opts[:pt] || 1)
-        val * ratio
-
-      true ->
-        val
+  defp apply_scaling(val, di, opts) do
+    case scaling_factor(di, opts) do
+      1 -> val
+      factor -> scale_value(val, factor)
     end
   end
 
-  defp apply_scaling(val, _di, _opts), do: val
+  defp scale_value(val, factor) when is_float(val), do: Float.round(val * factor, 4)
 
-  defp is_current_di?(di) do
-    di_int = DataId.to_integer(di)
-    di_int >>> 16 == 0x0202
+  defp scale_value(val, factor) when is_integer(val) do
+    scaled = val * factor
+    if is_float(scaled), do: Float.round(scaled, 4), else: scaled
   end
 
-  defp is_voltage_di?(di) do
-    di_int = DataId.to_integer(di)
+  defp scale_value(values, factor) when is_list(values) do
+    Enum.map(values, &scale_value(&1, factor))
+  end
+
+  defp scale_value(%{demand: demand} = map, factor) when is_number(demand) do
+    %{map | demand: scale_value(demand, factor)}
+  end
+
+  defp scale_value(val, _factor), do: val
+
+  defp scaling_factor(di, opts) do
+    cond do
+      multiplier = opts[:multiplier] ->
+        multiplier
+
+      opts[:ct] || opts[:pt] ->
+        di_int = DataId.to_integer(di)
+
+        cond do
+          is_voltage_di?(di_int) -> opts[:pt] || 1
+          is_current_di?(di_int) -> opts[:ct] || 1
+          is_power_or_energy_di?(di_int) -> (opts[:ct] || 1) * (opts[:pt] || 1)
+          true -> 1
+        end
+
+      true ->
+        1
+    end
+  end
+
+  defp is_current_di?(di_int) do
+    di_int >>> 16 == 0x0202 or di_int == 0x02800001
+  end
+
+  defp is_voltage_di?(di_int) do
     di_int >>> 16 == 0x0201
+  end
+
+  defp is_power_or_energy_di?(di_int) do
+    di3 = di_int >>> 24
+    di32 = di_int >>> 16
+
+    di3 in [0x00, 0x01] or
+      di32 in [0x0203, 0x0204, 0x0205] or
+      di_int in [0x02800003, 0x02800004, 0x02800005, 0x02800006]
   end
 
   defp notify(nil, _meta, _result), do: :ok
 
   defp notify(parent_pid, meta, result) do
-    send(parent_pid, {:ex_dlt645, meta, result})
+    public_meta = Map.drop(meta, [:match_read, :ignore_echo])
+    send(parent_pid, {:ex_dlt645, public_meta, result})
   end
 
   defp mode(%__MODULE__{active: true}), do: :active

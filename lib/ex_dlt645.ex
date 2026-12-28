@@ -1,7 +1,7 @@
 defmodule ExDlt645 do
   @moduledoc """
   A complete, idiomatic Elixir/OTP communication library for the DL/T 645-2007
-  (and 1997) electricity meter protocol.
+  electricity meter protocol.
 
   ## Architecture & Key Features
 
@@ -63,11 +63,19 @@ defmodule ExDlt645 do
 
   # Master conveniences
   defdelegate read_data(master, address, di, opts \\ []), to: Master
+  defdelegate read_after(master, address, di, seq, opts \\ []), to: Master
+  defdelegate read_all_data(master, address, di, opts \\ []), to: Master
   defdelegate read_address(master, opts \\ []), to: Master
   defdelegate write_data(master, address, di, data_payload, opts \\ []), to: Master
   defdelegate write_address(master, old_address, new_address, opts \\ []), to: Master
   defdelegate sync_time(master, datetime, opts \\ []), to: Master
   defdelegate freeze(master, address, freeze_time, opts \\ []), to: Master
+  defdelegate modify_baud(master, address, baud_or_z, opts \\ []), to: Master
+  defdelegate modify_password(master, address, di, old_pwd, new_pwd, opts \\ []), to: Master
+  defdelegate clear_demand(master, address, opts \\ []), to: Master
+  defdelegate clear_meter(master, address, opts \\ []), to: Master
+  defdelegate clear_event(master, address, event_di \\ 0xFFFFFFFF, opts \\ []), to: Master
+  defdelegate control(master, address, control_data, opts \\ []), to: Master
   defdelegate custom_request(master, raw_packet, opts \\ []), to: Master
 
   # Query & Diagnostic conveniences
@@ -89,5 +97,9 @@ defmodule ExDlt645 do
   defdelegate parse_frame(binary), to: Codec
   defdelegate pack_read_request(address, di, opts \\ []), to: Codec
   defdelegate pack_read_response(address, di, value_bytes, opts \\ []), to: Codec
+  defdelegate pack_read_after_request(address, di, seq, opts \\ []), to: Codec
+  defdelegate pack_read_after_response(address, di, value_bytes, seq, opts \\ []), to: Codec
+  defdelegate error_reason(code), to: Codec
+  defdelegate error_reasons(code), to: Codec
   defdelegate checksum(binary), to: Codec
 end

@@ -5,6 +5,55 @@ All notable changes to `ex_dlt645` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-28
+
+### Added
+
+- **Complete Data Block (`:block`) Encoding & Decoding (`ExDlt645.DataId`)**:
+  - Implemented full `:block` encode/decode support across Table A.1 energy blocks (`0x00xxFF00`..`0x00xxFF0C`), Table A.2 demand blocks (`0x01xxFF00`..`0x01xxFF0C`, plus phase A/B/C demands), Table A.3 variable blocks (voltage `0x0201FF00`, current `0x0202FF00`, active/reactive/apparent power `0x0203FF00`..`0x0205FF00`, power factor `0x0206FF00`, phase angle `0x0207FF00`, waveform distortion `0x0208`..`0x0209`, harmonics `0x020A`..`0x020B`), and Table A.5 status word block (`0x040005FF`).
+  - Added signed BCD support (`ExDlt645.BCD.decode_signed_integer/2`, `encode_signed_integer/3`, `decode_signed_float/3`, `encode_signed_float/4`) using MSB bit 7 (`0x80`) sign encoding and `signed: boolean()` metadata on `ExDlt645.DataId.Info` for bidirectional energy, current, power, power factor, and meter temperature.
+- **Follow-Up Data Frames (`0x12`) & Multi-Frame Reassembly**:
+  - Added `ExDlt645.Codec.pack_read_after_request/4`, `pack_read_after_response/5`, `has_next: true` support on `pack_read_response/4`, and `seq` on `ExDlt645.Frame`.
+  - Added `ExDlt645.Master.read_after/5` and `ExDlt645.Master.read_all_data/4` (with top-level delegates in `ExDlt645`) to automatically follow `has_next: true` frames (`0x12`), reassemble fragmented payloads, decode, and apply scaling.
+  - Added `:max_frame_data_bytes` (`1..196`, default `196`) auto-chunking for `0x11`/`0x12` responses on both `ExDlt645.Slave` and `ExDlt645.TcpServer`.
+- **Extended Control Codes (`0x17`..`0x1C`) & Expanded DI Tables (A.4, A.5, A.6)**:
+  - Implemented `0x17` modify baud rate (`modify_baud/4`, `Codec.baud_code/1`, `Codec.decode_baud_code/1`), `0x18` modify password (`modify_password/6`), `0x19` clear demand (`clear_demand/3`), `0x1A` clear meter (`clear_meter/3`), `0x1B` clear event (`clear_event/4`), and `0x1C` relay/alarm control (`control/4`) across `Codec`, `Master`, `Slave`, `TcpServer`, and `ExDlt645`.
+  - Expanded `ExDlt645.DataId` coverage for Table A.4 events (loss/under/over voltage/current, phase break, power reversal, overload, power-down records, programming/clear/clock/cover-open counters), Table A.5 parameters (with `:nn`, `:nnnn`, `:yymmddhhmm`, `:ddhh` formats), and Table A.6 freeze quantities (timed/instant/tariff/hourly/daily freeze timestamps and energy/demand/variable blocks).
+- **Ergonomic Writes, Exception Bitmask Decoding & Active Target Routing**:
+  - `ExDlt645.Master.write_data/5` now accepts native Elixir terms (numbers, lists, maps, `%Time{}`, etc.) and automatically encodes them via `ExDlt645.DataId.encode_value/2`, while still accepting pre-encoded binaries.
+  - Added `ExDlt645.Codec.error_reasons/1` (and `ExDlt645.error_reasons/1`) to decode all active bits in the DL/T 645-2007 Table 2 1-byte ERR bitmask.
+  - Added `:d_pid` option on `ExDlt645.Master.start_link/2` to route active-mode notifications to a specified process, and `ignore_echo: true` on `custom_request/3`.
+  - Added IPv6 bracket URL parsing (`tcp://[::1]:port`) in `ExDlt645.Transport.Tcp` and `"localhost"` / IPv6 binding in `ExDlt645.TcpServer`.
+- **Fuzzing & Stress Testing Harness**:
+  - Added 4-phase protocol decoder/framer fuzzing script (`fuzz/fuzz_decoders.exs`) and performance/concurrency stress benchmark (`benchmarks/stress_test.exs`).
+
+### Changed
+
+- **Standard DL/T 645-2007 ERR Bitmask Alignment**:
+  - Aligned `ExDlt645.Codec.error_reason/1` and `error_reasons/1` with DL/T 645-2007 Table 2 (`0x01` `:other_error`, `0x02` `:no_requested_data`, `0x04` `:password_error`, `0x08` `:cannot_change_baud`, `0x10` `:annual_time_zone_over`, `0x20` `:daily_time_period_over`, `0x40` `:tariff_over`).
+  - `ExDlt645.Slave` and `ExDlt645.TcpServer` now return standard error code `0x02` (`:no_requested_data`) instead of `0x20` when a requested DI does not exist.
+- **Table A.3 `0x028000xx` Data Identifiers Corrected to Standard**:
+  - Corrected zero-line current to `0x02800001` (signed), meter temperature to `0x02800007` (signed), internal clock battery voltage to `0x02800008`, external battery voltage to `0x02800009`, and internal battery working time to `0x0280000A` (4-byte `:xxxxxxxx`), and added `0x02800003`..`0x02800006` (demand/power estimates).
+- **Physics-Aware CT/PT Scaling (`ExDlt645.Master`)**:
+  - `:ct` and `:pt` options now scale only physically matching DIs (voltage × PT, current including `0x02800001` × CT, energy/demand/power × CT × PT) and properly scale `:block` lists and demand maps; dimensionless or unrelated quantities (power factor, frequency, temperature, phase angle) are left unscaled. Explicit `:multiplier` continues to apply directly.
+- **Standard Broadcast (`999999999999`) Semantics**:
+  - Restricted `999999999999` broadcast acceptance in `ExDlt645.Slave` and `ExDlt645.TcpServer` strictly to no-reply broadcast commands (`0x08` sync time, `0x16` broadcast freeze), and updated `ExDlt645.Master.freeze/4` to dispatch without waiting for a reply when targeting `"999999999999"`.
+- **DL/T 645 Serial Port Defaults**:
+  - `ExDlt645.Master` and `ExDlt645.Slave` now default UART framing options to `data_bits: 8, parity: :even, stop_bits: 1` (overridable via `:uart_opts`).
+
+### Fixed
+
+- **Framer & Codec Hardening**:
+  - Fixed a `MatchError` in `ExDlt645.Framer` when random stream noise contained a valid `0x68..0x68` header whose trailing end delimiter was not `0x16` (discovered via fuzzing).
+  - Counted leading `0xFE` bytes before non-`0x68` noise in `Framer` `:noise_bytes` telemetry.
+  - Enforced the 255-byte DL/T 645 payload limit in `ExDlt645.Codec.pack_frame/4` (raising `ArgumentError` on overflow), strict DI range validation in Tables A.1/A.2 (returning `{:error, :unknown_di}`), `weekday in 0..6` validation for `:yymmddww`, and accurate `0x11`/`0x12`/`0x14`/`0x15`/`0x08` frame parsing.
+- **Transport, Concurrency & Server Resilience**:
+  - Brought `ExDlt645.Transport.Virtual` to parity with `Transport.Tcp`: closing or terminating wakes pending readers with `{:error, :closed}`, closed reads return `{:error, :closed}`, concurrent reads return `{:error, :busy}`, dead readers are cleaned up via `Process.monitor`, re-opening detaches any prior bus, and `flush/2` cancels active framing timers.
+  - Added per-client `rx_framing_timeout` (default `500` ms) self-healing to `ExDlt645.TcpServer`, monitored/cleaned up async `write_callback` workers via `spawn_monitor`, and made `ExDlt645.Slave` `write_callback` execution non-blocking and crash-isolated (`rescue` + `catch`).
+  - Propagated `:max_preamble_bytes` from `Master` `:uart_opts` into passive/active `Framer` instances and stripped internal metadata keys (`:match_read`, `:ignore_echo`) from active-mode notifications.
+  - Updated `ExDlt645.Telemetry` context normalization to accept keyword lists as well as maps, and enriched `:raw_frame` telemetry metadata on `ExDlt645.Slave` and `ExDlt645.TcpServer`.
+  - Removed inaccurate DL/T 645-1997 claims from package description and documentation.
+
 ## [0.1.7] - 2026-12-21
 
 ### Fixed

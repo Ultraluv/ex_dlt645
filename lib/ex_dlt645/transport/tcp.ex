@@ -237,9 +237,24 @@ defmodule ExDlt645.Transport.Tcp do
   end
 
   defp parse_tcp_url("tcp://" <> rest) do
-    case String.split(rest, ":") do
-      [h, p] -> {String.to_charlist(h), String.to_integer(p)}
-      [h] -> {String.to_charlist(h), 10001}
+    case rest do
+      "[" <> ipv6_rest ->
+        case String.split(ipv6_rest, "]", parts: 2) do
+          [host, ":" <> port_str] ->
+            {String.to_charlist(host), String.to_integer(port_str)}
+
+          [host, ""] ->
+            {String.to_charlist(host), 10001}
+
+          _ ->
+            {~c"127.0.0.1", 10001}
+        end
+
+      _ ->
+        case String.split(rest, ":", parts: 2) do
+          [h, p] -> {String.to_charlist(h), String.to_integer(p)}
+          [h] -> {String.to_charlist(h), 10001}
+        end
     end
   end
 

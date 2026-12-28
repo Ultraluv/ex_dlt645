@@ -108,8 +108,8 @@ defmodule ExDlt645.Framer do
       {<<>>, _offset} ->
         {acc, buffer}
 
-      {remaining, _offset} ->
-        scan(remaining, acc, max_preamble)
+      {remaining, offset} ->
+        scan(remaining, count_by(acc, :noise_bytes, offset), max_preamble)
     end
   end
 

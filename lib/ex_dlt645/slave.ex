@@ -22,12 +22,14 @@ defmodule ExDlt645.Slave do
             uart_opts: [],
             status: :closed,
             preamble_count: 4,
+            max_frame_data_bytes: 196,
             allow_write_address: true,
             write_mode: :memory,
             write_callback: nil,
             password: nil,
             operator_code: nil,
             telemetry_context: %{},
+            callback_monitors: %{},
             data: %{},
             framer: %Framer{}
 
@@ -48,6 +50,8 @@ defmodule ExDlt645.Slave do
   - `:transport` - Optional explicit Transport module.
   - `:data` - Map of initial data items `%{di => value}`.
   - `:preamble_count` - Number of `0xFE` preamble bytes on response frames (`0..4`, default `4`).
+  - `:max_frame_data_bytes` - Maximum payload bytes per `0x11`/`0x12` response frame before auto-chunking (`1..196`, default `196`).
+  - `:uart_opts` - Options passed to UART or virtual transport (defaults to `data_bits: 8, parity: :even, stop_bits: 1, rx_framing_timeout: 500`).
   - `:allow_write_address` - Whether `0x15` write-address requests are allowed (default `true`).
     When `false`, `0x15` returns DL/T 645 error code `0x04` (unauthorized) without mutating address.
   - `:write_mode` - Handling mode for `0x14` write-data requests: `:memory` (default), `:read_only`,
@@ -131,6 +135,9 @@ defmodule ExDlt645.Slave do
       uart_opts
       |> Keyword.put(:active, true)
       |> Keyword.put_new(:speed, 2400)
+      |> Keyword.put_new(:data_bits, 8)
+      |> Keyword.put_new(:parity, :even)
+      |> Keyword.put_new(:stop_bits, 1)
       |> Keyword.put_new(:rx_framing_timeout, 500)
       |> Keyword.put_new(:framing, {Framer, telemetry: metadata})
 
@@ -148,6 +155,7 @@ defmodule ExDlt645.Slave do
       uart_opts: uart_opts,
       status: status,
       preamble_count: common.preamble_count,
+      max_frame_data_bytes: common.max_frame_data_bytes,
       allow_write_address: common.allow_write_address,
       write_mode: common.write_mode,
       write_callback: common.write_callback,
@@ -227,20 +235,32 @@ defmodule ExDlt645.Slave do
   end
 
   def handle_info({:circuits_uart, _tty, raw_bytes}, state) when is_binary(raw_bytes) do
-    Telemetry.raw_frame(
-      :rx,
-      Telemetry.transport_type(state.transport),
-      raw_bytes,
-      state.telemetry_context
-    )
+    metadata = link_metadata(state.transport, state.uart_pid, state.telemetry_context)
+    Telemetry.raw_frame(:rx, Telemetry.transport_type(state.transport), raw_bytes, metadata)
 
     # When Framer emits framed packet
-    case Codec.parse_frame(
-           raw_bytes,
-           link_metadata(state.transport, state.uart_pid, state.telemetry_context)
-         ) do
+    case Codec.parse_frame(raw_bytes, metadata) do
       {:ok, %Frame{} = frame} ->
         handle_incoming_frame(frame, state)
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:write_callback_done, pid, frame, req, started, cb_result}, state) do
+    {ref, remaining_monitors} = Map.pop(state.callback_monitors, pid)
+    if is_reference(ref), do: Process.demonitor(ref, [:flush])
+    state = %{state | callback_monitors: remaining_monitors}
+    {next, outcome, error_code, response} = finish_write_callback(state, req, cb_result)
+    next = send_and_report(next, frame, outcome, error_code, response, started)
+    {:noreply, next}
+  end
+
+  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+    case Map.get(state.callback_monitors, pid) do
+      ^ref ->
+        {:noreply, %{state | callback_monitors: Map.delete(state.callback_monitors, pid)}}
 
       _ ->
         {:noreply, state}
@@ -251,6 +271,11 @@ defmodule ExDlt645.Slave do
 
   @impl true
   def terminate(_reason, state) do
+    Enum.each(state.callback_monitors, fn {pid, ref} ->
+      Process.demonitor(ref, [:flush])
+      Process.exit(pid, :kill)
+    end)
+
     if state.uart_pid do
       started = System.monotonic_time()
       result = state.transport.close(state.uart_pid)
@@ -275,52 +300,76 @@ defmodule ExDlt645.Slave do
   end
 
   defp handle_incoming_frame(%Frame{} = frame, state) do
-    if BCD.address_match?(state.address, frame.address) do
+    if accepts_frame?(state.address, frame) do
       started = System.monotonic_time()
-      {next, outcome, error_code, response} = process_request(frame, state)
-      write_result = if response, do: state.transport.write(state.uart_pid, response)
 
-      {write_status, write_reason} =
-        case write_result do
-          nil ->
-            {:not_required, nil}
+      case prepare_async_write_callback(frame, state) do
+        {:async, cb, req} ->
+          slave_pid = self()
 
-          :ok ->
-            Telemetry.raw_frame(
-              :tx,
-              Telemetry.transport_type(state.transport),
-              response,
-              state.telemetry_context
-            )
+          {worker_pid, monitor_ref} =
+            spawn_monitor(fn ->
+              cb_result =
+                try do
+                  cb.(req)
+                rescue
+                  _ -> :callback_exception
+                catch
+                  _, _ -> :callback_exception
+                end
 
-            {:ok, nil}
+              send(slave_pid, {:write_callback_done, self(), frame, req, started, cb_result})
+            end)
 
-          {:error, reason} ->
-            {:error, reason}
-        end
+          {:noreply,
+           %{state | callback_monitors: Map.put(state.callback_monitors, worker_pid, monitor_ref)}}
 
-      metadata = link_metadata(state.transport, state.uart_pid, state.telemetry_context)
+        {:sync, {next, outcome, error_code, response}} ->
+          {:noreply, send_and_report(next, frame, outcome, error_code, response, started)}
 
-      Telemetry.emit(
-        [:slave, :service],
-        %{count: 1, duration: System.monotonic_time() - started},
-        Map.merge(metadata, %{
-          address: next.address,
-          func: frame.func,
-          di: request_di(frame),
-          result: outcome,
-          meter_error_code: error_code,
-          write_result: write_status,
-          reason: write_reason,
-          responded: write_status == :ok
-        })
-      )
-
-      {:noreply, next}
+        :not_async ->
+          {next, outcome, error_code, response} = process_request(frame, state)
+          {:noreply, send_and_report(next, frame, outcome, error_code, response, started)}
+      end
     else
       # Not addressed to this meter
       {:noreply, state}
     end
+  end
+
+  defp send_and_report(next, frame, outcome, error_code, response, started) do
+    metadata = link_metadata(next.transport, next.uart_pid, next.telemetry_context)
+    write_result = if response, do: next.transport.write(next.uart_pid, response)
+
+    {write_status, write_reason} =
+      case write_result do
+        nil ->
+          {:not_required, nil}
+
+        :ok ->
+          Telemetry.raw_frame(:tx, Telemetry.transport_type(next.transport), response, metadata)
+          {:ok, nil}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+
+    Telemetry.emit(
+      [:slave, :service],
+      %{count: 1, duration: System.monotonic_time() - started},
+      Map.merge(metadata, %{
+        address: next.address,
+        func: frame.func,
+        di: request_di(frame),
+        result: outcome,
+        meter_error_code: error_code,
+        write_result: write_status,
+        reason: write_reason,
+        responded: write_status == :ok
+      })
+    )
+
+    next
   end
 
   @doc false
@@ -330,6 +379,9 @@ defmodule ExDlt645.Slave do
     normalized_data = Map.new(data, fn {k, v} -> {DataId.to_integer(k), v} end)
 
     preamble_count = normalize_preamble_count(Keyword.get(params, :preamble_count, 4))
+
+    max_frame_data_bytes =
+      normalize_max_frame_data_bytes(Keyword.get(params, :max_frame_data_bytes, 196))
 
     allow_write_address =
       normalize_bool(Keyword.get(params, :allow_write_address, true), :allow_write_address)
@@ -344,6 +396,7 @@ defmodule ExDlt645.Slave do
       address: address,
       data: normalized_data,
       preamble_count: preamble_count,
+      max_frame_data_bytes: max_frame_data_bytes,
       allow_write_address: allow_write_address,
       write_mode: write_mode,
       write_callback: write_callback,
@@ -354,16 +407,63 @@ defmodule ExDlt645.Slave do
   end
 
   @doc false
-  def process_request(%Frame{func: 0x11, di: di}, state) do
-    pack_opts = [preamble_count: state.preamble_count]
+  def accepts_frame?(meter_address, %Frame{address: target_address, func: func}) do
+    if BCD.broadcast_address?(target_address) do
+      func in [0x08, 0x16]
+    else
+      BCD.address_match?(meter_address, target_address)
+    end
+  end
 
+  @doc false
+  def process_request(%Frame{func: 0x11, di: di}, state) do
     with {:ok, value} <- Map.fetch(state.data, di),
          {:ok, encoded} <- DataId.encode_value(di, value) do
-      {state, :ok, nil, Codec.pack_read_response(state.address, di, encoded, pack_opts)}
+      max_first = state.max_frame_data_bytes
+
+      if byte_size(encoded) <= max_first do
+        pack_opts = [preamble_count: state.preamble_count, has_next: false]
+        {state, :ok, nil, Codec.pack_read_response(state.address, di, encoded, pack_opts)}
+      else
+        <<chunk::bytes-size(^max_first), _rest::binary>> = encoded
+        pack_opts = [preamble_count: state.preamble_count, has_next: true]
+        {state, :ok, nil, Codec.pack_read_response(state.address, di, chunk, pack_opts)}
+      end
     else
-      :error -> service_error(state, 0x11, 0x20, :unknown_di)
+      :error -> service_error(state, 0x11, 0x02, :unknown_di)
       {:error, _} -> service_error(state, 0x11, 0x01, :invalid_value)
     end
+  end
+
+  def process_request(%Frame{func: 0x12, di: di, seq: seq}, state)
+      when is_integer(seq) and seq >= 1 do
+    with {:ok, value} <- Map.fetch(state.data, di),
+         {:ok, encoded} <- DataId.encode_value(di, value) do
+      first_len = state.max_frame_data_bytes
+      cont_len = min(state.max_frame_data_bytes, 195)
+      offset = first_len + (seq - 1) * cont_len
+      total = byte_size(encoded)
+
+      if offset < total do
+        remaining = total - offset
+        take = min(cont_len, remaining)
+        chunk = binary_part(encoded, offset, take)
+        has_next = offset + take < total
+        pack_opts = [preamble_count: state.preamble_count, has_next: has_next]
+
+        {state, :ok, nil,
+         Codec.pack_read_after_response(state.address, di, chunk, seq, pack_opts)}
+      else
+        service_error(state, 0x12, 0x02, :no_requested_data)
+      end
+    else
+      :error -> service_error(state, 0x12, 0x02, :unknown_di)
+      {:error, _} -> service_error(state, 0x12, 0x01, :invalid_value)
+    end
+  end
+
+  def process_request(%Frame{func: 0x12}, state) do
+    service_error(state, 0x12, 0x02, :no_requested_data)
   end
 
   def process_request(%Frame{func: 0x13}, state) do
@@ -408,10 +508,107 @@ defmodule ExDlt645.Slave do
 
   def process_request(%Frame{func: 0x08}, state), do: {state, :broadcast, nil, nil}
 
-  def process_request(%Frame{func: 0x16}, state) do
-    pack_opts = [preamble_count: state.preamble_count]
-    {state, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x16, <<>>, pack_opts)}
+  def process_request(%Frame{func: 0x16} = frame, state) do
+    if BCD.broadcast_address?(frame.address) do
+      {state, :broadcast, nil, nil}
+    else
+      pack_opts = [preamble_count: state.preamble_count]
+      {state, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x16, <<>>, pack_opts)}
+    end
   end
+
+  def process_request(%Frame{func: 0x17, raw_data: <<z>>}, state) do
+    case Codec.decode_baud_code(z) do
+      {:ok, _baud} ->
+        pack_opts = [preamble_count: state.preamble_count]
+        {state, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x17, <<z>>, pack_opts)}
+
+      {:error, _} ->
+        service_error(state, 0x17, 0x08, :invalid_baud)
+    end
+  end
+
+  def process_request(
+        %Frame{
+          func: 0x18,
+          raw_data: <<_di_wire::bytes-size(4), old_pwd::bytes-size(4), new_pwd::bytes-size(4)>>
+        },
+        state
+      ) do
+    cond do
+      state.write_mode == :read_only ->
+        service_error(state, 0x18, 0x04, :read_only)
+
+      not (is_nil(state.password) or state.password == old_pwd) ->
+        service_error(state, 0x18, 0x04, :unauthorized)
+
+      true ->
+        next = if is_nil(state.password), do: state, else: %{state | password: new_pwd}
+        pack_opts = [preamble_count: state.preamble_count]
+        {next, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x18, new_pwd, pack_opts)}
+    end
+  end
+
+  def process_request(
+        %Frame{func: func, raw_data: <<req_pwd::bytes-size(4), req_op::bytes-size(4)>>},
+        state
+      )
+      when func in [0x19, 0x1A] do
+    cond do
+      state.write_mode == :read_only ->
+        service_error(state, func, 0x04, :read_only)
+
+      not credentials_valid?(state, req_pwd, req_op) ->
+        service_error(state, func, 0x04, :unauthorized)
+
+      true ->
+        pack_opts = [preamble_count: state.preamble_count]
+        {state, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| func, <<>>, pack_opts)}
+    end
+  end
+
+  def process_request(
+        %Frame{
+          func: 0x1B,
+          raw_data: <<req_pwd::bytes-size(4), req_op::bytes-size(4), _event_di::bytes-size(4)>>
+        },
+        state
+      ) do
+    cond do
+      state.write_mode == :read_only ->
+        service_error(state, 0x1B, 0x04, :read_only)
+
+      not credentials_valid?(state, req_pwd, req_op) ->
+        service_error(state, 0x1B, 0x04, :unauthorized)
+
+      true ->
+        pack_opts = [preamble_count: state.preamble_count]
+        {state, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x1B, <<>>, pack_opts)}
+    end
+  end
+
+  def process_request(
+        %Frame{
+          func: 0x1C,
+          raw_data: <<req_pwd::bytes-size(4), req_op::bytes-size(4), _ctrl_data::binary>>
+        },
+        state
+      ) do
+    cond do
+      state.write_mode == :read_only ->
+        service_error(state, 0x1C, 0x04, :read_only)
+
+      not credentials_valid?(state, req_pwd, req_op) ->
+        service_error(state, 0x1C, 0x04, :unauthorized)
+
+      true ->
+        pack_opts = [preamble_count: state.preamble_count]
+        {state, :ok, nil, Codec.pack_frame(state.address, 0x80 ||| 0x1C, <<>>, pack_opts)}
+    end
+  end
+
+  def process_request(%Frame{func: func}, state) when func in 0x17..0x1C,
+    do: {state, :invalid_payload, nil, nil}
 
   def process_request(_other, state), do: {state, :unsupported_function, nil, nil}
 
@@ -507,6 +704,8 @@ defmodule ExDlt645.Slave do
         cb.(req)
       rescue
         _ -> :callback_exception
+      catch
+        _, _ -> :callback_exception
       end
 
     finish_write_callback(state, req, cb_result)
@@ -563,6 +762,14 @@ defmodule ExDlt645.Slave do
           "expected :preamble_count to be an integer in 0..4, got: #{inspect(other)}"
   end
 
+  defp normalize_max_frame_data_bytes(bytes) when is_integer(bytes) and bytes in 1..196,
+    do: bytes
+
+  defp normalize_max_frame_data_bytes(other) do
+    raise ArgumentError,
+          "expected :max_frame_data_bytes to be an integer in 1..196, got: #{inspect(other)}"
+  end
+
   defp normalize_bool(value, _key) when is_boolean(value), do: value
 
   defp normalize_bool(other, key) do
@@ -603,8 +810,8 @@ defmodule ExDlt645.Slave do
       0x02060000 => 1.000,
       # Grid Frequency: 50.00 Hz
       0x02800002 => 50.00,
-      # Temperature: 25.0 ℃
-      0x02800040 => 25.0
+      # Temperature: 25.0 ℃ (DL/T 645-2007 Table A.3: 0x02800007)
+      0x02800007 => 25.0
     }
   end
 end

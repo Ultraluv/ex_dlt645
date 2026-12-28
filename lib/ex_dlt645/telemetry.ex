@@ -102,6 +102,14 @@ defmodule ExDlt645.Telemetry do
     end
   end
 
+  def normalize_context(context) when is_list(context) do
+    if Keyword.keyword?(context) do
+      context |> Map.new() |> normalize_context()
+    else
+      %{}
+    end
+  end
+
   def normalize_context(_), do: %{}
 
   @doc "Enables or disables raw frame telemetry for this library at runtime (default: false)."

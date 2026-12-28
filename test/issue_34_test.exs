@@ -80,12 +80,13 @@ defmodule ExDlt645.Issue34Test do
   test "Slave.set_values/2 and TcpServer.set_values/2 atomically update multiple DIs" do
     {:ok, slave} =
       Slave.start_link(
-        tty: "virtual-issue34-#{System.unique_integer([:positive])}",
+        tty: "virtual:issue34_#{System.unique_integer([:positive])}",
         address: "000000000002"
       )
 
     on_exit(fn -> if Process.alive?(slave), do: Slave.stop(slave) end)
 
+    assert %{status: :open, transport: :virtual} = Slave.state(slave)
     assert :ok = Slave.set_values(slave, [{0x02010100, 221.1}, {"02020100", 2.5}])
     assert {:ok, 221.1} = Slave.get_value(slave, 0x02010100)
     assert {:ok, 2.5} = Slave.get_value(slave, 0x02020100)

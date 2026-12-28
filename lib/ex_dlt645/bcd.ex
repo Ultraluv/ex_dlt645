@@ -63,6 +63,16 @@ defmodule ExDlt645.BCD do
   end
 
   @doc """
+  Returns `true` if the address is the DL/T 645 broadcast address `999999999999`.
+  """
+  @spec broadcast_address?(String.t()) :: boolean()
+  def broadcast_address?(addr) when is_binary(addr) do
+    addr |> String.trim() |> String.upcase() |> String.pad_leading(12, "0") == "999999999999"
+  end
+
+  def broadcast_address?(_), do: false
+
+  @doc """
   Checks if a slave address matches a target address.
   Supports broadcast address `AAAAAAAAAAAA`, `999999999999`, and per-nibble wildcard `A`.
   """
@@ -139,19 +149,93 @@ defmodule ExDlt645.BCD do
   end
 
   @doc """
-  Decodes a BCD binary into a float or integer representing a fixed-point decimal.
+  Decodes a signed BCD binary into an integer.
+
+  In DL/T 645-2007, negative values set bit 7 (`0x80`) of the most significant
+  byte (the last byte in little-endian wire order).
+  """
+  @spec decode_signed_integer(binary(), :little | :big) :: integer()
+  def decode_signed_integer(bytes, endianness \\ :little)
+  def decode_signed_integer(<<>>, _endianness), do: 0
+
+  def decode_signed_integer(bytes, endianness) when is_binary(bytes) do
+    [msb | rest] =
+      case endianness do
+        :little -> bytes |> :erlang.binary_to_list() |> Enum.reverse()
+        :big -> bytes |> :erlang.binary_to_list()
+      end
+
+    negative? = (msb &&& 0x80) != 0
+    clean_msb = msb &&& 0x7F
+
+    msb_hi = clean_msb >>> 4 &&& 0x0F
+    msb_lo = clean_msb &&& 0x0F
+
+    if msb_hi > 7 or msb_lo > 9 do
+      raise ArgumentError, "Invalid signed BCD MSB byte: 0x#{Integer.to_string(msb, 16)}"
+    end
+
+    magnitude =
+      Enum.reduce(rest, msb_hi * 10 + msb_lo, fn b, acc ->
+        hi = b >>> 4 &&& 0x0F
+        lo = b &&& 0x0F
+
+        if hi > 9 or lo > 9 do
+          raise ArgumentError, "Invalid BCD byte: 0x#{Integer.to_string(b, 16)}"
+        end
+
+        acc * 100 + hi * 10 + lo
+      end)
+
+    if negative?, do: -magnitude, else: magnitude
+  end
+
+  @doc """
+  Encodes a signed integer into BCD binary with the specified byte size and endianness.
+  Negative values set bit 7 (`0x80`) of the most significant byte.
+  """
+  @spec encode_signed_integer(integer(), pos_integer(), :little | :big) :: binary()
+  def encode_signed_integer(val, byte_count, endianness \\ :little)
+      when is_integer(val) and is_integer(byte_count) and byte_count > 0 do
+    negative? = val < 0
+    abs_val = abs(val)
+    max_magnitude = 8 * pow10(byte_count * 2 - 1) - 1
+
+    if abs_val > max_magnitude do
+      raise ArgumentError,
+            "Signed integer #{val} exceeds maximum capacity for #{byte_count} signed BCD bytes"
+    end
+
+    <<msb, rest::binary>> = encode_integer(abs_val, byte_count, :big)
+    signed_msb = if negative?, do: msb ||| 0x80, else: msb
+    big_bytes = <<signed_msb, rest::binary>>
+
+    case endianness do
+      :big ->
+        big_bytes
+
+      :little ->
+        big_bytes |> :erlang.binary_to_list() |> Enum.reverse() |> :erlang.list_to_binary()
+    end
+  end
+
+  @doc """
+  Decodes a BCD binary into a float representing a fixed-point decimal.
   For example, with `decimals: 2` and bytes `<<0x45, 0x23, 0x01, 0x00>>` (little-endian), returns `123.45`.
   """
   @spec decode_float(binary(), non_neg_integer(), :little | :big) :: float()
   def decode_float(bytes, decimals, endianness \\ :little) do
     int_val = decode_integer(bytes, endianness)
+    scale_down(int_val, decimals)
+  end
 
-    if decimals == 0 do
-      int_val * 1.0
-    else
-      divisor = :math.pow(10, decimals)
-      Float.round(int_val / divisor, decimals)
-    end
+  @doc """
+  Decodes a signed BCD binary into a float representing a fixed-point decimal.
+  """
+  @spec decode_signed_float(binary(), non_neg_integer(), :little | :big) :: float()
+  def decode_signed_float(bytes, decimals, endianness \\ :little) do
+    int_val = decode_signed_integer(bytes, endianness)
+    scale_down(int_val, decimals)
   end
 
   @doc """
@@ -159,10 +243,28 @@ defmodule ExDlt645.BCD do
   """
   @spec encode_float(number(), non_neg_integer(), non_neg_integer(), :little | :big) :: binary()
   def encode_float(num, byte_count, decimals, endianness \\ :little) when is_number(num) do
-    multiplier = round(:math.pow(10, decimals))
-    int_val = round(num * multiplier)
+    int_val = round(num * pow10(decimals))
     encode_integer(int_val, byte_count, endianness)
   end
+
+  @doc """
+  Encodes a signed float or numeric value into a fixed-point signed BCD binary.
+  """
+  @spec encode_signed_float(number(), pos_integer(), non_neg_integer(), :little | :big) ::
+          binary()
+  def encode_signed_float(num, byte_count, decimals, endianness \\ :little) when is_number(num) do
+    int_val = round(num * pow10(decimals))
+    encode_signed_integer(int_val, byte_count, endianness)
+  end
+
+  defp scale_down(int_val, 0), do: int_val * 1.0
+
+  defp scale_down(int_val, decimals) do
+    Float.round(int_val / pow10(decimals), decimals)
+  end
+
+  defp pow10(0), do: 1
+  defp pow10(n) when is_integer(n) and n > 0, do: 10 * pow10(n - 1)
 
   @doc """
   Decodes a 6-byte BCD timestamp `YYMMDDhhmmss` (transmitted order: ss, mm, hh, DD, MM, YY).
